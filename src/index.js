@@ -91,6 +91,8 @@ export function selectRange(session, measurement, retainTokens, balanced = toolP
   if (surface.length !== priced.length || surface.some((seq, i) => seq !== priced[i].seq)) {
     throw new Error('context-budget: token-meter surface does not match the session surface')
   }
+  // Newer dsh (seen in 0.2.2 and 0.3.0) keeps the system prompt as the first node and does not let it be compacted.
+  const first = session.eventAt?.(surface[0])?.type === 'system/message' ? 1 : 0
   let accumulated = 0
   let keepFrom = priced.length
   for (let i = priced.length - 1; i >= 0; i -= 1) {
@@ -98,9 +100,9 @@ export function selectRange(session, measurement, retainTokens, balanced = toolP
     keepFrom = i
     if (accumulated >= retainTokens) break
   }
-  while (keepFrom > 0 && !balanced(session, surface[keepFrom])) keepFrom -= 1
-  if (keepFrom === 0) return null
-  return { start: surface[0], end: surface[keepFrom - 1] }
+  while (keepFrom > first && !balanced(session, surface[keepFrom])) keepFrom -= 1
+  if (keepFrom <= first) return null
+  return { start: surface[first], end: surface[keepFrom - 1] }
 }
 
 const sec = (ms) => `${(ms / 1000).toFixed(0)} s`
@@ -193,7 +195,8 @@ export function apply(ctx, config = {}, internals = {}) {
   }
 
   async function compact(agent, view, signal) {
-    const compaction = agent.ctx.get('compaction')
+    // Web presets keep their engine in a private scope that agent.ctx cannot see; headless mounts it in the open.
+    const compaction = ctx.get('agentPresets')?.serviceFor(agent, 'compaction') ?? agent.ctx.get('compaction')
     if (compaction === undefined) {
       if (!warnedNoCompaction.has(agent.id)) {
         warnedNoCompaction.add(agent.id)

@@ -7,14 +7,16 @@ function fakeCtx(measurement = { totalTokens: 0, nodes: [] }) {
   const listeners = {}
   const commands = []
   const disposers = []
+  const services = {}
   const ctx = {
+    get: (key) => services[key],
     on: (event, cb) => { listeners[event] = cb },
     effect: (setup) => { disposers.push(setup()) },
     logger: { info: vi.fn(), warn: vi.fn(), exporter: vi.fn() },
     tokenMeter: { measure: vi.fn(() => measurement) },
     commands: { register: vi.fn((def) => { commands.push(def) }) },
   }
-  return { ctx, listeners, commands, measurement }
+  return { ctx, services, listeners, commands, measurement }
 }
 
 function fakeAgent({ provider = 'p', id = 'session-abcdef1234', nodes = [1], compaction = { compactRegion: vi.fn(async () => ({ shadowedSeqs: [1], shadowedTokenCount: 5 })) } } = {}) {
@@ -114,6 +116,14 @@ describe('selectRange', () => {
     const balanced = (s, seq) => seq !== 4
     expect(selectRange(session, { nodes }, 25, balanced)).toEqual({ start: 1, end: 2 })
   })
+  it('leaves the system message at the head out of the range (dsh 0.2.2 and 0.3.0 protect it)', () => {
+    const eventAt = (seq) => ({ seq, type: seq === 1 ? 'system/message' : 'user/message' })
+    const withHead = { ...session, eventAt }
+    expect(selectRange(withHead, { nodes }, 25, () => true)).toEqual({ start: 2, end: 3 })
+    expect(selectRange(withHead, { nodes }, 50, () => true)).toBeNull()                     // only the system message is left
+    expect(selectRange(withHead, { nodes }, 25, (s, seq) => seq <= 2)).toBeNull()           // backs up to the system message
+    expect(selectRange({ ...session, eventAt: () => ({ type: 'user/message' }) }, { nodes }, 25, () => true)).toEqual({ start: 1, end: 3 })
+  })
   it('returns null when the tail keeps everything or the surface is stale', () => {
     expect(selectRange(session, { nodes }, 60, () => true)).toBeNull()
     expect(() => selectRange({ surface: { nodes: [1, 2] } }, { nodes }, 10, () => true)).toThrow(/surface/)
@@ -212,6 +222,18 @@ describe('agent/pre-step decision', () => {
     await stepL({ agent, signal: signal() }, next)
     expect(agent.compaction.compactRegion).toHaveBeenCalledWith(1, 3, agent, expect.any(AbortSignal))
     expect(ctx.logger.info.mock.calls.at(-1)[0]).toMatch(/compacted 1 items \(~5 tokens\)/)
+  })
+
+  it('compact mode finds the engine a web preset keeps in its own scope', async () => {
+    const nodes = [1, 2, 3, 4]
+    const { stepL, ctx, services } = setup({ p: { hardCeilingTokens: 10, retainTokens: 10, action: 'compact' } })
+    const engine = { compactRegion: vi.fn(async () => ({ shadowedSeqs: [1, 2], shadowedTokenCount: 7 })) }
+    const agent = fakeAgent({ nodes, compaction: null })                    // agent.ctx cannot see it
+    services.agentPresets = { serviceFor: (a, key) => (a === agent && key === 'compaction' ? engine : undefined) }
+    ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 40, nodes: nodes.map((seq) => ({ seq, tokens: 10 })) })
+    await stepL({ agent, signal: signal() }, next)
+    expect(engine.compactRegion).toHaveBeenCalledWith(1, 3, agent, expect.any(AbortSignal))
+    expect(ctx.logger.warn).not.toHaveBeenCalled()
   })
 
   it('compact mode survives a failing compaction and a preset without compaction', async () => {
@@ -344,7 +366,7 @@ describe('package', () => {
     const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
     const range = pkg.peerDependencies['@deepseek-ai/dsh-compaction']
     // dsh skips a plugin at startup when its dsh peer range rejects the running version
-    for (const version of ['0.1.1-rc.2', '0.2.0-rc.2']) {
+    for (const version of ['0.1.1-rc.2', '0.2.0-rc.2', '0.2.2-rc.5', '0.3.0-rc.4']) {
       expect(semver.satisfies(version, range, { includePrerelease: true })).toBe(true)
     }
   })
