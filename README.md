@@ -71,13 +71,22 @@ context-budget (llamacpp / qwen3.8-long)
 
 Each sample line shows when it was measured, how many uncached tokens the server had to read, the wait for the first token, and whether the server answered partly from its prompt cache (warm) or read everything fresh (cold). Warm samples have flattering timings; the list makes that visible.
 
+## Compaction settings that switch compaction off
+
+Two settings stop dsh's own compaction from ever running on a local model, and dsh does not tell you. The plugin does, once per route, in the terminal where dsh runs. This needs no configuration.
+
+- **The window is too small for the compaction headroom.** compaction-basic keeps 65,536 tokens free on top of the reply reserve (the route's `maxTokens`). On a 32K or 64K window that leaves nothing, so compaction-basic turns itself off and only notes it in dsh's internal log. The plugin prints that note with the fix: a `modelPolicies` entry with a smaller `headroomTokens` for that route, which goes in the compaction-basic row of your agent preset (`~/.dsh/.agent-presets/<id>/agent.cordis.yml`; copy a shipped preset there first). It shows up at the start of the second step of a session, which is when compaction-basic first checks.
+- **The model has no `contextWindow`.** dsh then assumes 1,000,000 tokens, and compaction waits for a limit the server never reaches. The plugin prints the line to add under that model in your profile's existing `- id: llm-pi-ai` row.
+
+To turn these messages off, set `checkCompactionConfig: false` on `context-budget`.
+
 ## Notes
 
 - Works with any provider dsh streams from since nothing talks to the model server directly. Measurements come from dsh's own usage reports and wall-clock timing.
 - The plugin runs beside dsh's `compaction-basic`, which keeps its own threshold. Setting a per-model `thresholdRatio` there gives you a static ceiling with no plugin. The plugin adds the measured checks and the cost estimate.
 - Compaction summary requests are not measured, and an observed slow reply is forgotten once the context has been rewritten so one compaction does not trigger another.
 - If the session's agent preset has no compaction engine, `compact` behaves as `warn` (logged once per session).
-- Log lines are printed only when a check trips; a session that stays under the limits prints nothing.
+- Log lines are printed only when a check trips or a compaction setting needs fixing; a session that stays under the limits prints nothing else.
 
 ## License
 
