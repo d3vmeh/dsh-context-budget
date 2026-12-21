@@ -312,6 +312,11 @@ describe('/context-budget command and exporter', () => {
     expect(commands[0].handler({ agent: fakeAgent(), rawInput: '' }).text).toMatch(/no samples yet/)
   })
 
+  it('asks for warnings, which dsh 0.1 does not send to an exporter by default', () => {
+    const { ctx } = fakeCtx()
+    apply(ctx, { providers: {} })
+    expect(ctx.logger.exporter.mock.calls[0][0].levels).toEqual({ default: 2 })
+  })
   it('exporter prints only context-budget lines', () => {
     const { ctx } = setup({ p: { hardCeilingTokens: 1 } })
     const [exporter] = ctx.logger.exporter.mock.calls[0]
@@ -429,5 +434,109 @@ describe('compaction config warnings', () => {
     await settle()
     expect(ctx.logger.info).not.toHaveBeenCalled()
     expect(ctx.llm.resolveModelInfo).not.toHaveBeenCalled()
+  })
+})
+
+describe('pausing compaction that does not help', () => {
+  const messages = [{ role: 'system', content: 's' }, { role: 'user', content: 'h'.repeat(500) }, { role: 'user', content: 'summarize' }]
+  const drainStream = async (it) => { const out = []; for await (const c of it) out.push(c); return out }
+  const request = (f, sessionId) => drainStream(f.listeners['llm/stream']({ provider: 'p', model: 'm', sessionId, messages }, async function* () { yield { type: 'finish', reason: { kind: 'stop' } } }))
+  /** Compact before `n` steps, each summary failing; returns the chunks each summary request got. */
+  async function run(f, n, sessionId = 'session-abcdef1234') {
+    const session = { id: sessionId }
+    const send = (type, data = {}) => f.listeners['session/event']?.(session, { type, data })
+    const server = vi.fn(async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })
+    const out = []
+    for (let i = 0; i < n; i += 1) {
+      send('compaction/start', { turn: 1 })
+      out.push(await drainStream(f.listeners['llm/stream']({ provider: 'p', model: 'm', purpose: 'compaction', sessionId, messages }, server)))
+      send('compaction/end', { turn: 1, error: 'summary is not smaller than the shadowed content (347 estimated framed tokens >= 49)' })
+      send('step/start'); await request(f, sessionId); send('step/end')
+    }
+    return { out, server, send }
+  }
+  const said = (f, text) => f.ctx.logger.info.mock.calls.map((c) => c[0]).filter((l) => l.includes(text))
+
+  it('is on by default, without a providers entry, and answers with an error chunk', async () => {
+    expect(Config({}).pauseFailedCompaction).toBe(true)
+    const f = fakeCtx(); apply(f.ctx, {})
+    const { out, server } = await run(f, 5)
+    expect(server).toHaveBeenCalledTimes(2)
+    expect(out[2]).toEqual([{ type: 'finish', reason: { kind: 'error', failure: { code: 'COMPACTION_PAUSED', message: expect.stringContaining('/compact') } } }])
+    const lines = said(f, 'Pausing')
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatch(/^context-budget: p session=abcdef12 compaction ran on 2 steps in a row without helping \(summary is not smaller/)
+  })
+  it('does nothing when pauseFailedCompaction is false', async () => {
+    const f = fakeCtx(); apply(f.ctx, { pauseFailedCompaction: false })
+    const { server } = await run(f, 5)
+    expect(server).toHaveBeenCalledTimes(5)
+    expect(said(f, 'Pausing')).toHaveLength(0)
+  })
+  it('shows the pause in /context-budget, also for a provider that is not guarded', async () => {
+    const f = fakeCtx(); apply(f.ctx, {})
+    const agent = fakeAgent()
+    expect(f.commands[0].handler({ agent }).text).not.toMatch(/paused/)
+    await run(f, 3)
+    expect(f.commands[0].handler({ agent }).text).toMatch(/not guarded[\s\S]*compaction: paused/)
+  })
+  it('hears the still-above-threshold log line even with checkCompactionConfig off', async () => {
+    const f = fakeCtx(); apply(f.ctx, { checkCompactionConfig: false })
+    const session = { id: 's' }; const send = (type, data = {}) => f.listeners['session/event'](session, { type, data })
+    const server = vi.fn(async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })
+    for (let i = 0; i < 4; i += 1) {
+      send('compaction/start', { turn: 1 })
+      const [chunk] = await drainStream(f.listeners['llm/stream']({ provider: 'p', model: 'm', purpose: 'compaction', sessionId: 's', messages }, server))
+      if (chunk.reason.kind === 'error') { send('compaction/end', { turn: 1, error: 'x' }) } else {
+        send('compaction/end', { turn: 1 })
+        f.ctx.logger.exporter.mock.calls[0][0].export({ args: ['step compaction failed: compaction still above threshold after 2 compaction attempts (9 estimated tokens >= threshold 5); continuing the turn'] })
+      }
+      send('step/start'); await request(f, 's'); send('step/end')
+    }
+    expect(server).toHaveBeenCalledTimes(2)
+  })
+  it("pauses the plugin's own compaction when its check still trips afterwards, without repeating the failure", async () => {
+    const f = setup({ p: { hardCeilingTokens: 10, retainTokens: 0, action: 'compact' } }, { totalTokens: 100, nodes: [{ seq: 1, tokens: 50 }, { seq: 2, tokens: 50 }] })
+    const server = vi.fn(async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })
+    const agent = fakeAgent({ nodes: [1, 2] })
+    const send = (type, data = {}) => f.listeners['session/event']({ id: agent.id }, { type, data })
+    agent.compaction.compactRegion = vi.fn(async () => {
+      send('compaction/start', { turn: 1 })
+      const [chunk] = await drainStream(f.streamL({ provider: 'p', model: 'm', purpose: 'compaction', sessionId: agent.id, messages }, server))
+      if (chunk.reason.kind === 'error') { send('compaction/end', { turn: 1, error: chunk.reason.failure.message }); throw Object.assign(new Error(chunk.reason.failure.message), { code: chunk.reason.failure.code }) }
+      send('compaction/end', { turn: 1 })
+      return { shadowedSeqs: [1], shadowedTokenCount: 5 }
+    })
+    for (let i = 0; i < 5; i += 1) { await f.stepL({ agent, signal: signal() }, next); send('step/start'); await request(f, agent.id); send('step/end') }
+    expect(server).toHaveBeenCalledTimes(2)
+    expect(said(f, 'Pausing')).toHaveLength(1)
+    expect(f.ctx.logger.warn.mock.calls.filter((c) => c[0].includes('compaction failed'))).toHaveLength(0)
+  })
+  it("does not hold back dsh's own compaction because the plugin's own is paused", async () => {
+    const f = setup({ p: { hardCeilingTokens: 10, retainTokens: 0, action: 'compact' } }, { totalTokens: 100, nodes: [{ seq: 1, tokens: 50 }, { seq: 2, tokens: 50 }] })
+    const agent = fakeAgent({ nodes: [1, 2] }); const own = vi.fn(); const dsh = vi.fn()
+    const send = (type, data = {}) => f.listeners['session/event']({ id: agent.id }, { type, data })
+    const summary = async (server) => {
+      send('compaction/start', { turn: 1 })
+      const [chunk] = await drainStream(f.streamL({ provider: 'p', model: 'm', purpose: 'compaction', sessionId: agent.id, messages }, async function* () { server(); yield { type: 'finish', reason: { kind: 'stop' } } }))
+      send('compaction/end', chunk.reason.kind === 'error' ? { turn: 1, error: chunk.reason.failure.message } : { turn: 1 })
+      if (chunk.reason.kind === 'error') throw Object.assign(new Error('x'), { code: chunk.reason.failure.code })
+      return { shadowedSeqs: [1], shadowedTokenCount: 5 }
+    }
+    agent.compaction.compactRegion = () => summary(own)
+    for (let i = 0; i < 5; i += 1) { await f.stepL({ agent, signal: signal() }, next); await summary(dsh); send('step/start'); await request(f, agent.id); send('step/end') }
+    expect(own).toHaveBeenCalledTimes(2)
+    expect(dsh).toHaveBeenCalledTimes(5)
+    expect(said(f, 'Pausing')[0]).toMatch(/hardCeilingTokens/)
+  })
+  it('drops what it knows about a session when dsh disposes it', async () => {
+    const f = fakeCtx(); apply(f.ctx, {})
+    await run(f, 3)
+    f.listeners['session/disposed']({ id: 'session-abcdef1234' })
+    expect(f.commands[0].handler({ agent: fakeAgent() }).text).not.toMatch(/paused/)
+  })
+  it('a broken event never reaches the session', () => {
+    const f = fakeCtx(); apply(f.ctx, {})
+    expect(() => f.listeners['session/event'](undefined, undefined)).not.toThrow()
   })
 })

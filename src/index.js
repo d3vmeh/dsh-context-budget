@@ -1,6 +1,7 @@
 import z from '@deepseek-ai/schemastery'
 import { toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import { compactionAdvice, isDefaultWindow, parseCompactionFailure, windowAdvice } from './config-check.js'
+import { PAUSED_CODE, createPause, pauseAdvice } from './pause.js'
 
 export const name = 'context-budget'
 export const inject = ['llm', 'tokenMeter', 'commands']
@@ -19,6 +20,7 @@ const providerSchema = z.object({
 export const Config = z.object({
   providers: z.dict(providerSchema).default({}),
   checkCompactionConfig: z.boolean().default(true),
+  pauseFailedCompaction: z.boolean().default(true),
 })
 
 export function validateConfig(config) {
@@ -139,15 +141,25 @@ export function apply(ctx, config = {}, internals = {}) {
   const checking = config?.checkCompactionConfig !== false
   const relayed = new Set()    // route/model keys already explained
   const windowChecked = new Set()
+  const pausing = config?.pauseFailedCompaction !== false
+  const newPause = (own) => createPause({
+    report: ({ provider, sessionId, reason }) => ctx.logger.info(pauseAdvice({ tag: `${provider} session=${shortId(sessionId)}`, reason, own })),
+  })
+  // Tracked apart, so that a limit set too low here never holds back dsh's own compaction.
+  const dshPause = newPause(false)
+  const ownPause = newPause(true)
+  const compacting = new Set()   // ids of sessions this plugin is compacting right now
 
   // The dsh host keeps plugin logs in memory only; print just this plugin's lines. compaction-basic's
   // own config errors land in the same buffer and are never shown, so explain them here too.
   ctx.logger.exporter({
+    levels: { default: 2 },   // dsh 0.1 leaves warnings out unless asked
     export: (message) => {
       const line = message.args?.[0]
       if (typeof line !== 'string') return
-      if (line.startsWith('context-budget:')) console.log(line)
-      else if (checking) {
+      if (line.startsWith('context-budget:')) { console.log(line); return }
+      if (pausing) dshPause.onLog(line)
+      if (checking) {
         const failure = parseCompactionFailure(line)
         if (failure === undefined) return
         const key = `${failure.kind}|${failure.route}/${failure.model}`
@@ -170,6 +182,36 @@ export function apply(ctx, config = {}, internals = {}) {
     } catch { /* the check is advice only */ }
   }
 
+  function onSessionEvent(session, event) {
+    const automatic = event.type.startsWith('compaction/') && event.data.turn !== null
+    if (!automatic || compacting.has(String(session.id))) ownPause.onEvent(session, event)
+    if (!automatic || !compacting.has(String(session.id))) dshPause.onEvent(session, event)
+  }
+
+  /** Pass a summary request on, or answer it with an error while compaction is paused. */
+  async function* summarize(options, next) {
+    const pause = compacting.has(String(options.sessionId)) ? ownPause : dshPause
+    const failure = pause.intercept(options)
+    if (failure !== undefined) {
+      yield { type: 'finish', reason: { kind: 'error', failure } }
+      return
+    }
+    for await (const chunk of next()) {
+      if (chunk.type === 'finish') pause.onSummaryEnd(options.sessionId, chunk.reason)
+      yield chunk
+    }
+  }
+
+  if (pausing) {
+    ctx.on('session/event', (session, event) => {
+      try { onSessionEvent(session, event) } catch { /* never disturb the session log */ }
+    })
+    ctx.on('session/disposed', (session) => {
+      ownPause.forget(session?.id)
+      dshPause.forget(session?.id)
+    })
+  }
+
   ctx.on('llm/stream', async function* (options, next) {
     if (checking && typeof options?.provider === 'string' && typeof options?.model === 'string') {
       const key = `${options.provider}/${options.model}`
@@ -177,6 +219,11 @@ export function apply(ctx, config = {}, internals = {}) {
         windowChecked.add(key)
         checkWindow(options.provider, options.model)
       }
+    }
+    if (pausing) {
+      if (options.purpose === 'compaction') return yield* summarize(options, next)
+      ownPause.intercept(options)
+      dshPause.intercept(options)
     }
     // Compaction summaries are cold, one-off prefills: not representative, so not measured.
     if (providers[options.provider] === undefined || options.purpose === 'compaction') return yield* next()
@@ -242,10 +289,15 @@ export function apply(ctx, config = {}, internals = {}) {
     try {
       const range = selectRange(agent.session, view.measurement, view.cfg.retainTokens, balanced)
       if (range === null) { ctx.logger.info(`context-budget: ${view.tag} nothing compactable`); return }
-      const result = await compaction.compactRegion(range.start, range.end, agent, signal)
+      const id = String(agent.id)
+      compacting.add(id)
+      let result
+      try { result = await compaction.compactRegion(range.start, range.end, agent, signal) } finally { compacting.delete(id) }
       lastTtft.delete(String(agent.id))
       ctx.logger.info(`context-budget: ${view.tag} compacted ${result.shadowedSeqs.length} items (~${result.shadowedTokenCount} tokens)`)
+      if (evaluate(view.cfg, ctx.tokenMeter.measure(agent.session).totalTokens, undefined, view.rate) !== undefined) ownPause.markNotHelped(agent.id)
     } catch (error) {
+      if (error?.code === PAUSED_CODE) return   // already reported once
       ctx.logger.warn(`context-budget: ${view.tag} compaction failed: ${errorMessage(error)}; continuing`)
     }
   }
@@ -267,6 +319,11 @@ export function apply(ctx, config = {}, internals = {}) {
     }
     return next()
   })
+
+  function pausedLine(agent) {
+    if (dshPause.isPaused(agent.id)) return '\n  compaction: paused, it was not helping (/compact still works)'
+    return ownPause.isPaused(agent.id) ? "\n  early compaction: paused, it was not helping (dsh's own still runs)" : ''
+  }
 
   function report(agent) {
     const view = inspect(agent)
@@ -290,6 +347,6 @@ export function apply(ctx, config = {}, internals = {}) {
   ctx.commands.register({
     name: 'context-budget',
     description: 'Show context budget measurements for this session',
-    handler: (invocation) => ({ kind: 'success', text: report(invocation.agent) }),
+    handler: (invocation) => ({ kind: 'success', text: report(invocation.agent) + pausedLine(invocation.agent) }),
   })
 }
