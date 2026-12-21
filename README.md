@@ -80,13 +80,33 @@ Two settings stop dsh's own compaction from ever running on a local model, and d
 
 To turn these messages off, set `checkCompactionConfig: false` on `context-budget`.
 
+## Compaction that keeps running without helping
+
+Sometimes compaction runs but does not free enough space. dsh does not remember that, so it asks the model for another summary before the next step, and the one after that. On a local model each of those requests can cost minutes, and it may push your conversation out of the server's prompt cache. It happens when:
+
+- the summary is no smaller than the messages it would replace, gets cut off, or comes back empty
+- the context is still over dsh's limit after a summary, often because the system prompt, tools and reply reserve (`maxTokens`) already fill most of it
+- you switch to a model with a smaller window and the compaction needed for the switch keeps failing
+
+After two steps in a row like this, the plugin stops the summary requests for that session and prints why:
+
+```
+context-budget: llamacpp session=d1e4be82 compaction ran on 2 steps in a row without helping (summary is not smaller than the shadowed content (347 estimated framed tokens >= 49)). Pausing it for now.
+```
+
+It tries again once the history to summarize has doubled or after 5 skipped steps, and starts over after a step that needed no compaction. A server error, a timeout or a turn you stopped does not count. `/compact` is never paused, and neither is the compaction dsh runs when the server says the context is full. `/context-budget` shows when compaction is paused.
+
+With `action: compact`, the plugin's own early compaction is paused the same way if the limit still trips afterwards. dsh's compaction keeps running in that case.
+
+While dsh's compaction is paused, the context can grow past the point where dsh would normally compact. To turn the pause off, set `pauseFailedCompaction: false` on `context-budget`. It applies to every provider and needs no other configuration.
+
 ## Notes
 
 - Works with any provider dsh streams from since nothing talks to the model server directly. Measurements come from dsh's own usage reports and wall-clock timing.
 - The plugin runs beside dsh's `compaction-basic`, which keeps its own threshold. Setting a per-model `thresholdRatio` there gives you a static ceiling with no plugin. The plugin adds the measured checks and the cost estimate.
 - Compaction summary requests are not measured, and an observed slow reply is forgotten once the context has been rewritten so one compaction does not trigger another.
 - If the session's agent preset has no compaction engine, `compact` behaves as `warn` (logged once per session).
-- Log lines are printed only when a check trips or a compaction setting needs fixing; a session that stays under the limits prints nothing else.
+- Log lines are printed only when a check trips, a compaction setting needs fixing or compaction is paused. Otherwise the plugin prints nothing.
 
 ## License
 
