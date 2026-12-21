@@ -1,5 +1,6 @@
 import z from '@deepseek-ai/schemastery'
 import { toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
+import { compactionAdvice, isDefaultWindow, parseCompactionFailure, windowAdvice } from './config-check.js'
 
 export const name = 'context-budget'
 export const inject = ['llm', 'tokenMeter', 'commands']
@@ -17,6 +18,7 @@ const providerSchema = z.object({
 
 export const Config = z.object({
   providers: z.dict(providerSchema).default({}),
+  checkCompactionConfig: z.boolean().default(true),
 })
 
 export function validateConfig(config) {
@@ -134,15 +136,48 @@ export function apply(ctx, config = {}, internals = {}) {
     return m
   }
 
-  // The dsh host keeps plugin logs in memory only; print just this plugin's lines.
+  const checking = config?.checkCompactionConfig !== false
+  const relayed = new Set()    // route/model keys already explained
+  const windowChecked = new Set()
+
+  // The dsh host keeps plugin logs in memory only; print just this plugin's lines. compaction-basic's
+  // own config errors land in the same buffer and are never shown, so explain them here too.
   ctx.logger.exporter({
     export: (message) => {
-      const line = message.args[0]
-      if (typeof line === 'string' && line.startsWith('context-budget:')) console.log(line)
+      const line = message.args?.[0]
+      if (typeof line !== 'string') return
+      if (line.startsWith('context-budget:')) console.log(line)
+      else if (checking) {
+        const failure = parseCompactionFailure(line)
+        if (failure === undefined) return
+        const key = `${failure.kind}|${failure.route}/${failure.model}`
+        if (relayed.has(key)) return
+        relayed.add(key)
+        // Log outside the exporter call.
+        queueMicrotask(() => ctx.logger.info(compactionAdvice(failure)))
+      }
     },
   })
 
+  // A model that declares no contextWindow runs on dsh's 1,000,000 default, so compaction never starts.
+  async function checkWindow(provider, model) {
+    try {
+      const info = await ctx.llm.resolveModelInfo(provider, model)
+      const descriptors = ctx.get('settings')?.describe?.()
+      if (isDefaultWindow({ descriptors, provider, model, resolvedWindow: info?.context?.contextWindow })) {
+        ctx.logger.info(windowAdvice(provider, model))
+      }
+    } catch { /* the check is advice only */ }
+  }
+
   ctx.on('llm/stream', async function* (options, next) {
+    if (checking && typeof options?.provider === 'string' && typeof options?.model === 'string') {
+      const key = `${options.provider}/${options.model}`
+      if (!windowChecked.has(key)) {
+        windowChecked.add(key)
+        checkWindow(options.provider, options.model)
+      }
+    }
     // Compaction summaries are cold, one-off prefills: not representative, so not measured.
     if (providers[options.provider] === undefined || options.purpose === 'compaction') return yield* next()
     const t0 = now()

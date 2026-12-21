@@ -371,3 +371,63 @@ describe('package', () => {
     }
   })
 })
+
+describe('compaction config warnings', () => {
+  const pressureLine = 'step compaction failed: compaction-basic: pin/pin-b reserves 1024 completion tokens and 65536 headroom tokens of its 32768-token context window, leaving no pressure budget; reduce the effective request maxTokens or compaction headroomTokens, or configure a larger adapter model contextWindow; continuing the turn'
+  const settle = () => new Promise((r) => setTimeout(r, 0))
+  const exporterOf = (ctx) => ctx.logger.exporter.mock.calls[0][0]
+  async function* one() { yield { type: 'finish', reason: { kind: 'stop' } } }
+  const drainStream = async (it) => { const out = []; for await (const c of it) out.push(c); return out }
+  const descriptors = (models) => [{ ns: 'llm-pi-ai', value: { providers: { pin: { models } } } }]
+
+  it('defaults to on', () => {
+    expect(Config({}).checkCompactionConfig).toBe(true)
+  })
+  it('relays compaction-basic config errors once per route and model, in plain words', async () => {
+    const { ctx } = fakeCtx()
+    apply(ctx, {})
+    const exp = exporterOf(ctx)
+    exp.export({ name: 'basic-compaction-engine', type: 'warn', args: [pressureLine] })
+    exp.export({ name: 'basic-compaction-engine', type: 'warn', args: [pressureLine] })
+    exp.export({ name: 'basic-compaction-engine', type: 'warn', args: ['step compaction failed: pi-ai stream idle timeout after 300000ms; continuing the turn'] })
+    await settle()
+    const lines = ctx.logger.info.mock.calls.map((c) => c[0]).filter((l) => l.includes('compaction is off'))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('headroomTokens: 4096')
+  })
+  it('warns once when a model runs on the 1,000,000 default window', async () => {
+    const { ctx, services, listeners } = fakeCtx()
+    services.settings = { describe: () => descriptors([{ id: 'm' }]) }
+    ctx.llm = { resolveModelInfo: vi.fn(async () => ({ context: { contextWindow: 1000000 } })) }
+    apply(ctx, {})
+    const chunks = await drainStream(listeners['llm/stream']({ provider: 'pin', model: 'm' }, one))
+    await drainStream(listeners['llm/stream']({ provider: 'pin', model: 'm' }, one))
+    await settle()
+    expect(chunks).toEqual([{ type: 'finish', reason: { kind: 'stop' } }])
+    expect(ctx.logger.info.mock.calls.filter((c) => c[0].includes('declares no contextWindow'))).toHaveLength(1)
+    expect(ctx.llm.resolveModelInfo).toHaveBeenCalledTimes(1)
+  })
+  it('says nothing for a declared window and never breaks the stream when the check fails', async () => {
+    const { ctx, services, listeners } = fakeCtx()
+    services.settings = { describe: () => descriptors([{ id: 'm', contextWindow: 131072 }]) }
+    ctx.llm = { resolveModelInfo: vi.fn(async () => ({ context: { contextWindow: 131072 } })) }
+    apply(ctx, {})
+    await drainStream(listeners['llm/stream']({ provider: 'pin', model: 'm' }, one))
+    ctx.llm.resolveModelInfo = vi.fn(async () => { throw new Error('boom') })
+    const chunks = await drainStream(listeners['llm/stream']({ provider: 'pin', model: 'other' }, one))
+    await settle()
+    expect(chunks).toHaveLength(1)
+    expect(ctx.logger.info.mock.calls.filter((c) => c[0].includes('declares no contextWindow'))).toHaveLength(0)
+  })
+  it('does neither when checkCompactionConfig is false', async () => {
+    const { ctx, services, listeners } = fakeCtx()
+    services.settings = { describe: () => descriptors([{ id: 'm' }]) }
+    ctx.llm = { resolveModelInfo: vi.fn(async () => ({ context: { contextWindow: 1000000 } })) }
+    apply(ctx, { checkCompactionConfig: false })
+    exporterOf(ctx).export({ name: 'basic-compaction-engine', type: 'warn', args: [pressureLine] })
+    await drainStream(listeners['llm/stream']({ provider: 'pin', model: 'm' }, one))
+    await settle()
+    expect(ctx.logger.info).not.toHaveBeenCalled()
+    expect(ctx.llm.resolveModelInfo).not.toHaveBeenCalled()
+  })
+})
