@@ -61,6 +61,8 @@ The desktop app has no terminal, so you won't see any of these lines there. Type
 Type it in a session to see the current values, and any compaction setting that needs fixing for the model you're using:
 
 ```
+Over your limit: 152340 tokens > ceiling 110000.
+
 context-budget (llamacpp / qwen3.8-long)
   context: 152340 tokens   ceiling 110000   [TRIP]
   last ttft: 41 s   limit 180 s
@@ -72,6 +74,8 @@ context-budget (llamacpp / qwen3.8-long)
   compact now: ~41.2 min   (retain 24000)
   action: warn
 ```
+
+The first line tells you if something needs attention: a setting to fix, a limit you passed, or paused compaction. dsh shows only the start of the output at first, so click it to see the rest.
 
 Each sample line shows when it was measured, how many uncached tokens the server had to read, the wait for the first token, and whether the server answered partly from its prompt cache (warm) or read everything fresh (cold). Warm samples have flattering timings; the list makes that visible.
 
