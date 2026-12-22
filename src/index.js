@@ -2,6 +2,7 @@ import z from '@deepseek-ai/schemastery'
 import { toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import { checkSettings, compactionAdvice, isDefaultWindow, parseCompactionFailure, windowAdvice } from './config-check.js'
 import { PAUSED_CODE, createPause, pauseAdvice } from './pause.js'
+import { createWarmSummary } from './warm-summary.js'
 
 export const name = 'context-budget'
 export const inject = ['llm', 'tokenMeter', 'commands']
@@ -21,6 +22,7 @@ export const Config = z.object({
   providers: z.dict(providerSchema).default({}),
   checkCompactionConfig: z.boolean().default(true),
   pauseFailedCompaction: z.boolean().default(true),
+  reuseCacheForSummaries: z.boolean().default(true),
 })
 
 export function validateConfig(config) {
@@ -151,6 +153,10 @@ export function apply(ctx, config = {}, internals = {}) {
   const dshPause = newPause(false)
   const ownPause = newPause(true)
   const compacting = new Set()   // ids of sessions this plugin is compacting right now
+  const warmSummary = config?.reuseCacheForSummaries === false ? undefined : createWarmSummary({
+    sessionOf: (id) => ctx.get('sessions')?.get(id),
+    windowOf: async (provider, model) => (await ctx.llm.resolveModelInfo(provider, model))?.context?.contextWindow,
+  })
 
   // The dsh host keeps plugin logs in memory only; print just this plugin's lines. compaction-basic's
   // own config errors land in the same buffer and are never shown, so explain them here too.
@@ -237,17 +243,24 @@ export function apply(ctx, config = {}, internals = {}) {
   /** Pass a summary request on, or answer it with an error while compaction is paused. */
   async function* summarize(options, next) {
     const pause = compacting.has(String(options.sessionId)) ? ownPause : dshPause
-    const failure = pause.intercept(options)
+    const failure = pausing ? pause.intercept(options) : undefined
     if (failure !== undefined) {
       yield { type: 'finish', reason: { kind: 'error', failure } }
       return
     }
+    await warmSummary?.warm(options)
+    let wroteText = false
     for await (const chunk of next()) {
-      if (chunk.type === 'finish') pause.onSummaryEnd(options.sessionId, chunk.reason)
+      if (chunk.type === 'text-delta' && chunk.text?.trim()) wroteText = true
+      if (chunk.type === 'finish') {
+        pause.onSummaryEnd(options.sessionId, chunk.reason)
+        warmSummary?.onEnd(options, chunk.reason, wroteText)
+      }
       yield chunk
     }
   }
 
+  if (warmSummary !== undefined) ctx.on('session/disposed', (session) => { warmSummary.forget(session?.id) })
   if (pausing) {
     ctx.on('session/event', (session, event) => {
       try { onSessionEvent(session, event) } catch { /* never disturb the session log */ }
@@ -266,13 +279,19 @@ export function apply(ctx, config = {}, internals = {}) {
         checkWindow(options.provider, options.model)
       }
     }
+    if (options.purpose === 'compaction') return yield* summarize(options, next)
     if (pausing) {
-      if (options.purpose === 'compaction') return yield* summarize(options, next)
       ownPause.intercept(options)
       dshPause.intercept(options)
     }
-    // Compaction summaries are cold, one-off prefills: not representative, so not measured.
-    if (providers[options.provider] === undefined || options.purpose === 'compaction') return yield* next()
+    // Compaction summaries are one-off requests: not representative, so not measured.
+    if (providers[options.provider] === undefined) {
+      for await (const chunk of next()) {
+        warmSummary?.remember(options, chunk)
+        yield chunk
+      }
+      return
+    }
     const t0 = now()
     let ttft
     let usage
@@ -280,6 +299,7 @@ export function apply(ctx, config = {}, internals = {}) {
       for await (const chunk of next()) {
         if (ttft === undefined) ttft = now() - t0
         if (chunk.type === 'usage') usage = chunk.usage
+        warmSummary?.remember(options, chunk)
         yield chunk
       }
     } finally {
