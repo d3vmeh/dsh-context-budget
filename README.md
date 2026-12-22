@@ -22,7 +22,9 @@ Any configured check can be tripped. If you leave the check unset, it is skipped
 dsh plugin --profile web add dsh-context-budget
 ```
 
-Then in `~/.dsh/profiles/web/cordis.patch.yml`:
+In the desktop app, install `dsh-context-budget` from the Plugins page instead.
+
+Then in `~/.dsh/profiles/web/cordis.patch.yml` (`profiles/desktop` for the desktop app). A new file ends with a line that is only `[]`. Replace that line, because dsh won't start if there is anything after it.
 
 ```yaml
 - id: context-budget
@@ -36,9 +38,9 @@ Then in `~/.dsh/profiles/web/cordis.patch.yml`:
         action: warn                 # warn (default) or compact
 ```
 
-The provider key is the route name from your dsh settings. Each provider entry needs at least one check. After installing the plugin, restart `dsh web` and open a new session. 
+The provider key is the route name from your dsh settings. Each provider entry needs at least one check. After installing the plugin, restart dsh and open a new session. 
 
-Check the composed config with `dsh --profile web --dump-config`.
+Check the composed config with `dsh --profile web --dump-config` (this doesn't work for the desktop profile).
 
 ## What it does when a check trips
 
@@ -52,9 +54,11 @@ Check the composed config with `dsh --profile web --dump-config`.
 
 Compaction itself costly on local runs ( summary prompt and the rewritten context both prefill cold) which is what the `compacting now` estimate shows, so a lower ceiling with a larger `retainTokens` usually costs less overall than many small compactions.
 
+The desktop app has no terminal, so you won't see any of these lines there. Type `/context-budget` in a session instead.
+
 ## `/context-budget`
 
-Type it in a session to see the current values:
+Type it in a session to see the current values, and any compaction setting that needs fixing for the model you're using:
 
 ```
 context-budget (llamacpp / qwen3.8-long)
@@ -71,14 +75,66 @@ context-budget (llamacpp / qwen3.8-long)
 
 Each sample line shows when it was measured, how many uncached tokens the server had to read, the wait for the first token, and whether the server answered partly from its prompt cache (warm) or read everything fresh (cold). Warm samples have flattering timings; the list makes that visible.
 
-## Compaction settings that switch compaction off
+## Compaction settings that don't fit your model
 
-Two settings stop dsh's own compaction from ever running on a local model, and dsh does not tell you. The plugin does, once per route, in the terminal where dsh runs. This needs no configuration.
+dsh's own compaction has default settings that don't always work for local models. The plugin checks them once per model and prints what to change. This needs no configuration.
 
-- **The window is too small for the compaction headroom.** compaction-basic keeps 65,536 tokens free on top of the reply reserve (the route's `maxTokens`). On a 32K or 64K window that leaves nothing, so compaction-basic turns itself off and only notes it in dsh's internal log. The plugin prints that note with the fix: a `modelPolicies` entry with a smaller `headroomTokens` for that route, which goes in the compaction-basic row of your agent preset (`~/.dsh/.agent-presets/<id>/agent.cordis.yml`; copy a shipped preset there first). It shows up at the start of the second step of a session, which is when compaction-basic first checks.
-- **The model has no `contextWindow`.** dsh then assumes 1,000,000 tokens, and compaction waits for a limit the server never reaches. The plugin prints the line to add under that model in your profile's existing `- id: llm-pi-ai` row.
+- **Compaction never runs because the window is too small.** dsh keeps 65,536 tokens free as headroom, on top of the space for the reply (the model's `maxTokens`). On a 32K or 64K window that leaves nothing, so dsh turns compaction off and only notes it in its internal log. The same can happen on windows up to around 110K, depending on `maxTokens`.
+- **Compaction starts too early.** On a larger window the same headroom can make dsh compact long before it needs to. For example, with a 131K window and `maxTokens: 32768` it starts at about 32K tokens, when the window is only 25% full. You get this message when compaction would start before the window is half full.
+- **The model has no `contextWindow`.** dsh then assumes 1,000,000 tokens and waits for a limit your server never reaches. The plugin prints the line to add under that model in your profile's existing `- id: llm-pi-ai` row.
 
-To turn these messages off, set `checkCompactionConfig: false` on `context-budget`.
+The first two show up at the second step of a session, or whenever you type `/context-budget` after that. To turn these messages off, set `checkCompactionConfig: false` on `context-budget`.
+
+## Changing dsh's compaction settings
+
+The messages above give you a few lines like these to add to dsh's compaction:
+
+```yaml
+modelPolicies:
+  - provider: llamacpp
+    model: qwen3.8-long
+    headroomTokens: 12288
+    maxTokens: 16384
+```
+
+`maxTokens` here is the longest a summary can be. If you leave it out, dsh uses `headroomTokens` for that too, and a small headroom would cut your summaries off.
+
+Where these lines go depends on your dsh version.
+
+**dsh 0.2 and 0.3, web and desktop.** Compaction is part of each agent preset, so you need your own copy of a preset. If you already have one in your `cordis.patch.yml`, you only need steps 3 and 4.
+
+1. Open the `standard` preset for your version on GitHub, for example [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/bundle/web-app/presets/standard.patch.yml), and copy the whole file to the end of `~/.dsh/profiles/web/cordis.patch.yml` (`profiles/desktop` for the desktop app).
+2. In your copy, change `id: preset-standard` to `id: preset-local` and `id: standard` to `id: local`, and add `name: Local` below that.
+3. Find the `compaction-basic` row in your copy and add a `config` to it:
+
+   ```yaml
+                 - id: compaction-basic
+                   name: '@deepseek-ai/dsh-compaction-basic'
+                   config:
+                     modelPolicies:
+                       - provider: llamacpp
+                         model: qwen3.8-long
+                         headroomTokens: 12288
+                         maxTokens: 16384
+   ```
+
+4. Restart dsh and pick the Local preset for a new session. You can also make it the default in Settings.
+
+Don't use a short `- id: compaction-basic` or `- id: preset-standard` row for this. The first one has no effect in the web and desktop apps, and the second one replaces the whole preset, so you would lose its tools. Your copy also doesn't change when you update dsh, so make a new one after an update.
+
+**dsh headless.** There a short row in `~/.dsh/profiles/headless/cordis.patch.yml` is enough:
+
+```yaml
+- id: compaction-basic
+  config:
+    modelPolicies:
+      - provider: llamacpp
+        model: qwen3.8-long
+        headroomTokens: 12288
+        maxTokens: 16384
+```
+
+**dsh 0.1.** Presets are files in `~/.dsh/.agent-presets/<id>/agent.cordis.yml`, and the `config` goes under the `compaction-basic` row in there. dsh 0.1 doesn't have `headroomTokens`, so leave that line out. dsh 0.2 and later don't read that folder anymore.
 
 ## Compaction that keeps running without helping
 
@@ -88,7 +144,7 @@ Sometimes compaction runs but does not free enough space. dsh does not remember 
 - the context is still over dsh's limit after a summary, often because the system prompt, tools and reply reserve (`maxTokens`) already fill most of it
 - you switch to a model with a smaller window and the compaction needed for the switch keeps failing
 
-After two steps in a row like this, the plugin stops the summary requests for that session and prints why:
+After two steps in a row like this, the plugin stops the summary requests for that session and prints the reason:
 
 ```
 context-budget: llamacpp session=d1e4be82 compaction ran on 2 steps in a row without helping (summary is not smaller than the shadowed content (347 estimated framed tokens >= 49)). Pausing it for now.
