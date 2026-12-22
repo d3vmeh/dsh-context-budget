@@ -52,7 +52,7 @@ Check the composed config with `dsh --profile web --dump-config` (this doesn't w
 
 - `compact`: prints the same line, then asks dsh's compaction engine to summarize everything except the system prompt and the most recent `retainTokens`, cut at a tool-call boundary. The outcome is printed too (`compacted N items (~T tokens)` or `compaction failed: ...; continuing`). The step always continues.
 
-Compaction itself costly on local runs ( summary prompt and the rewritten context both prefill cold) which is what the `compacting now` estimate shows, so a lower ceiling with a larger `retainTokens` usually costs less overall than many small compactions.
+Compaction itself is costly on local runs, because the server may have to read the whole summary prompt and then the rewritten context from scratch. The `compacting now` estimate shows that worst case. When the summary can reuse the prompt cache (see below) it costs less. A lower ceiling with a larger `retainTokens` usually costs less overall than many small compactions.
 
 The desktop app has no terminal, so you won't see any of these lines there. Type `/context-budget` in a session instead.
 
@@ -139,6 +139,24 @@ Don't use a short `- id: compaction-basic` or `- id: preset-standard` row for th
 ```
 
 **dsh 0.1.** Presets are files in `~/.dsh/.agent-presets/<id>/agent.cordis.yml`, and the `config` goes under the `compaction-basic` row in there. dsh 0.1 doesn't have `headroomTokens`, so leave that line out. dsh 0.2 and later don't read that folder anymore.
+
+## Summaries that reuse the prompt cache
+
+When dsh compacts, it sends the conversation to the model again and asks for a summary. The server should already have most of that in its prompt cache, but it often reads everything again, which can take minutes on a local model. That happens because the summary request doesn't start the same way as your last one:
+
+- dsh leaves out the reasoning effort. Qwen models put it at the very start of the prompt, so nothing after it can be reused.
+- dsh shortens long tool results right before the summary.
+- dsh leaves out the most recent messages, and some servers can't go back to an earlier point in a conversation.
+
+The plugin sends your last request again with dsh's summary instruction at the end, so the server only has to read the instruction. In my test sessions with Qwen4-35B on a Strix Halo, the server read 150 tokens for a summary instead of 21,000 to 29,000. On a slower setup or in a longer conversation, that re-read is what makes compaction take minutes.
+
+If the whole conversation wouldn't leave enough room for the summary, the plugin keeps dsh's shorter version and only sets the reasoning effort. It does the same right after a restart, or when dsh only summarizes a small part of the conversation.
+
+It leaves the summary request alone if you use a different model for summaries, or when the server has just said the context is full. If a changed request ever fails, dsh's own requests are used for the rest of that session.
+
+dsh still decides when to compact and which recent messages to keep. Since the model now sees those recent messages too, the summary may repeat a little of them. If your chat uses a high reasoning effort, the model may also think before it writes the summary, and that counts towards the summary's `maxTokens`.
+
+This is on for every provider. To turn it off, set `reuseCacheForSummaries: false` on `context-budget`.
 
 ## Compaction that keeps running without helping
 
