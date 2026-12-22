@@ -52,6 +52,7 @@ const setup = (providers, measurement, balanced = () => true) => {
   apply(f.ctx, { providers }, { now: () => now.t, balanced })
   return { ...f, now, streamL: f.listeners['llm/stream'], stepL: f.listeners['agent/pre-step'] }
 }
+const textOf = async (command, agent) => (await command.handler({ agent, rawInput: '' })).text
 const next = vi.fn(async () => ({ kind: 'enter', messages: [] }))
 const signal = () => new AbortController().signal
 
@@ -172,7 +173,7 @@ describe('llm/stream measurement', () => {
     const { streamL, now, ctx, commands } = setup({ p: { maxColdPrefillMs: 1 } })
     await stream(streamL, { provider: 'p', sessionId: 's1' }, [usage(5000, 3000), finish], 2000, now)
     ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 1, nodes: [] })
-    expect(commands[0].handler({ agent: fakeAgent(), rawInput: '' }).text).toMatch(/measured rate: 2500 tok\/s/)
+    expect(await textOf(commands[0], fakeAgent())).toMatch(/measured rate: 2500 tok\/s/)
   })
 
   it('forgets an observed ttft once the surface generation changes', async () => {
@@ -296,7 +297,7 @@ describe('/context-budget command and exporter', () => {
     const { streamL, now, ctx, commands } = setup({ p: { hardCeilingTokens: 100, maxColdPrefillMs: 60000, retainTokens: 20 } })
     await stream(streamL, { provider: 'p', sessionId: 'session-abcdef1234' }, [usage(2000, 0), finish], 1000, now)
     ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 150, nodes: [] })
-    const text = commands[0].handler({ agent: fakeAgent(), rawInput: '' }).text
+    const text = await textOf(commands[0], fakeAgent())
     expect(commands[0].name).toBe('context-budget')
     expect(text).toContain('context: 150 tokens')
     expect(text).toMatch(/ceiling 100.*\[TRIP\]/)
@@ -305,11 +306,11 @@ describe('/context-budget command and exporter', () => {
     expect(text).toContain('action: warn')
   })
 
-  it('reports an unconfigured provider and missing samples', () => {
+  it('reports an unconfigured provider and missing samples', async () => {
     const { ctx, commands } = setup({ p: { hardCeilingTokens: 100 } })
     ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 5, nodes: [] })
-    expect(commands[0].handler({ agent: fakeAgent({ provider: 'other' }), rawInput: '' }).text).toMatch(/not guarded/)
-    expect(commands[0].handler({ agent: fakeAgent(), rawInput: '' }).text).toMatch(/no samples yet/)
+    expect(await textOf(commands[0], fakeAgent({ provider: 'other' }))).toMatch(/not guarded/)
+    expect(await textOf(commands[0], fakeAgent())).toMatch(/no samples yet/)
   })
 
   it('asks for warnings, which dsh 0.1 does not send to an exporter by default', () => {
@@ -346,7 +347,7 @@ describe('v0.2: per-sample timestamp and cache state', () => {
     now.t += 600000
     await stream(streamL, { provider: 'p', sessionId: 'session-abcdef1234' }, [usage(8000), finish], 3000, now)
     now.t += 120000
-    const text = commands[0].handler({ agent: fakeAgent() }).text
+    const text = await textOf(commands[0], fakeAgent())
     const lines = text.split('\n').filter((l) => l.includes('tok in'))
     expect(lines).toHaveLength(2)
     expect(lines[0]).toContain('8000 tok in 3 s')
@@ -356,9 +357,9 @@ describe('v0.2: per-sample timestamp and cache state', () => {
     expect(lines[1]).toContain('warm')
     expect(lines[1]).toContain('12 min ago')
   })
-  it('no sample lines when there are no samples', () => {
+  it('no sample lines when there are no samples', async () => {
     const { commands } = setup({ p: { hardCeilingTokens: 100000 } })
-    const text = commands[0].handler({ agent: fakeAgent() }).text
+    const text = await textOf(commands[0], fakeAgent())
     expect(text).toContain('no samples yet')
     expect(text).not.toContain('tok in')
   })
@@ -390,7 +391,7 @@ describe('compaction config warnings', () => {
   })
   it('relays compaction-basic config errors once per route and model, in plain words', async () => {
     const { ctx } = fakeCtx()
-    apply(ctx, {})
+    apply(ctx, {}, { relayDelayMs: 0 })
     const exp = exporterOf(ctx)
     exp.export({ name: 'basic-compaction-engine', type: 'warn', args: [pressureLine] })
     exp.export({ name: 'basic-compaction-engine', type: 'warn', args: [pressureLine] })
@@ -437,6 +438,113 @@ describe('compaction config warnings', () => {
   })
 })
 
+describe('compaction that starts too early', () => {
+  const settle = () => new Promise((r) => setTimeout(r, 0))
+  const next = async () => ({ kind: 'enter' })
+  const policy = (extra = {}) => ({ auto: true, headroomTokens: 65536, thresholdRatio: 0.8, modelPolicies: [], ...extra })
+  function start({ config = policy(), plugin = {}, window = 131072, maxTokens = 32768, web = true, defaultMaxTokens } = {}) {
+    const f = fakeCtx()
+    f.ctx.llm = { resolveModelInfo: vi.fn(async () => ({ context: { contextWindow: window }, defaultMaxTokens })) }
+    const agent = fakeAgent({ compaction: web ? null : { config } })
+    agent.session.requestHeader = () => ({ config: { provider: 'p', model: 'm', ...(maxTokens !== null && { maxTokens }) } })
+    if (web) f.services.agentPresets = { serviceFor: () => ({ config }) }
+    apply(f.ctx, plugin, { relayDelayMs: 0 })
+    const step = async () => { await f.listeners['agent/pre-step']({ agent, signal: signal() }, next); await settle() }
+    return { ...f, agent, step, said: () => f.ctx.logger.info.mock.calls.map((c) => c[0]).filter((l) => l.includes('dsh compacts')) }
+  }
+  it.each([true, false])('warns once per model, for a provider without an entry (web preset: %s)', async (web) => {
+    const f = start({ web })
+    await f.step(); await f.step()
+    expect(f.said()).toHaveLength(1)
+    expect(f.said()[0]).toMatch(/p\/m at about 32768 tokens/)
+  })
+  it("uses the model's own policy and the default reply reserve", async () => {
+    const own = start({ config: policy({ modelPolicies: [{ provider: 'p', model: 'm', headroomTokens: 4096 }] }) })
+    await own.step()
+    expect(own.said()).toHaveLength(0)
+    const byDefault = start({ maxTokens: null, defaultMaxTokens: 32768 })
+    await byDefault.step()
+    expect(byDefault.said()).toHaveLength(1)
+  })
+  it('is quiet when switched off, without automatic compaction, for another engine and on dsh 0.1', async () => {
+    for (const o of [{ plugin: { checkCompactionConfig: false } }, { config: policy({ auto: false }) }, { config: undefined }, { config: { auto: true, thresholdRatio: 0.8, modelPolicies: [] } }]) {
+      const f = start(o)
+      if ('config' in o && o.config === undefined) f.services.agentPresets = { serviceFor: () => ({}) }
+      await f.step()
+      expect(f.said()).toHaveLength(0)
+    }
+  })
+  it('never holds up or breaks the step', async () => {
+    const f = start(); f.ctx.llm.resolveModelInfo = vi.fn(() => { throw new Error('boom') })
+    await expect(f.listeners['agent/pre-step']({ agent: f.agent, signal: signal() }, next)).resolves.toEqual({ kind: 'enter' })
+    await settle()
+    expect(f.said()).toHaveLength(0)
+  })
+  it('gives the same answer in /context-budget, for the desktop app without a terminal', async () => {
+    const f = start()
+    expect(await textOf(f.commands[0], f.agent)).toMatch(/not guarded[\s\S]*dsh compacts p\/m at about 32768/)
+    expect(await textOf(f.commands[0], f.agent)).not.toMatch(/\n\s*context-budget: dsh/)
+  })
+  it("reads each session's own preset, so a fixed one is shown as fixed", async () => {
+    const f = start()
+    const fixed = fakeAgent({ id: 'session-fixed' })
+    fixed.session.requestHeader = f.agent.session.requestHeader
+    const good = policy({ modelPolicies: [{ provider: 'p', model: 'm', headroomTokens: 12288 }] })
+    f.services.agentPresets = { serviceFor: (agent) => ({ config: agent === fixed ? good : policy() }) }
+    await f.step()
+    expect(await textOf(f.commands[0], fixed)).not.toMatch(/dsh compacts/)
+    expect(await textOf(f.commands[0], f.agent)).toMatch(/dsh compacts/)
+  })
+  it('still warns when the first session was fine or the first check failed', async () => {
+    const f = start()
+    f.services.agentPresets = { serviceFor: () => ({ config: policy({ headroomTokens: 4096 }) }) }
+    await f.step()
+    f.services.agentPresets = { serviceFor: () => ({ config: policy() }) }
+    const resolve = f.ctx.llm.resolveModelInfo
+    f.ctx.llm.resolveModelInfo = vi.fn(async () => { throw new Error('boom') })
+    await f.step()
+    expect(f.said()).toHaveLength(0)
+    f.ctx.llm.resolveModelInfo = resolve
+    await f.step(); await f.step()
+    expect(f.said()).toHaveLength(1)
+  })
+  it('counts a model without maxTokens as reserving nothing, as dsh does', async () => {
+    const f = start({ window: 100000, maxTokens: null })
+    await f.step()
+    expect(f.said()[0]).toMatch(/at about 34464 tokens/)
+  })
+  it('does not mix two models when the model changes during the check', async () => {
+    const f = start(); const old = f.agent.session.requestHeader()
+    f.ctx.llm.resolveModelInfo = vi.fn(async () => { f.agent.session.requestHeader = () => ({ config: { provider: 'p', model: 'other', maxTokens: 60000 } }); return { context: { contextWindow: 131072 } } })
+    f.agent.session.requestHeader = () => old
+    await f.step()
+    expect(f.said()[0]).toMatch(/p\/m at about 32768/)
+  })
+  const offLine = (reserved, headroom, window) => `step compaction failed: compaction-basic: p/m reserves ${reserved} completion tokens and ${headroom} headroom tokens of its ${window}-token context window, leaving no pressure budget; x; continuing the turn`
+  const all = (f) => f.ctx.logger.info.mock.calls.map((c) => c[0])
+  it("says it once when dsh's own log reports the same problem", async () => {
+    const f = start({ window: 32768, maxTokens: 16384 })
+    f.ctx.logger.exporter.mock.calls[0][0].export({ args: [offLine(16384, 65536, 32768)] })
+    await f.step()
+    f.ctx.logger.exporter.mock.calls[0][0].export({ args: [offLine(16384, 65536, 32768)] })
+    await settle(); await settle()
+    expect(all(f).filter((l) => l.includes('compaction is off'))).toHaveLength(1)
+  })
+  it('gives one answer when dsh rejects retainTokens because of the headroom', async () => {
+    const f = start({ window: 88000, maxTokens: 16384, config: policy({ retainRatio: 0.16 }) })
+    await f.step()
+    f.ctx.logger.exporter.mock.calls[0][0].export({ args: ['step compaction failed: BasicCompactionConfig: p/m retainTokens (11458) must be less than threshold tokens 6080; continuing the turn'] })
+    await settle(); await settle()
+    expect(all(f)).toHaveLength(1)
+    expect(all(f)[0]).toMatch(/compaction is off[\s\S]*headroomTokens: 8952/)
+  })
+  it('shows a missing contextWindow there too', async () => {
+    const f = start({ window: 1000000 })
+    f.services.settings = { describe: () => [{ ns: 'llm-pi-ai', value: { providers: { p: { models: [{ id: 'm' }] } } } }] }
+    expect(await textOf(f.commands[0], f.agent)).toMatch(/declares no contextWindow/)
+  })
+})
+
 describe('pausing compaction that does not help', () => {
   const messages = [{ role: 'system', content: 's' }, { role: 'user', content: 'h'.repeat(500) }, { role: 'user', content: 'summarize' }]
   const drainStream = async (it) => { const out = []; for await (const c of it) out.push(c); return out }
@@ -476,9 +584,9 @@ describe('pausing compaction that does not help', () => {
   it('shows the pause in /context-budget, also for a provider that is not guarded', async () => {
     const f = fakeCtx(); apply(f.ctx, {})
     const agent = fakeAgent()
-    expect(f.commands[0].handler({ agent }).text).not.toMatch(/paused/)
+    expect(await textOf(f.commands[0], agent)).not.toMatch(/paused/)
     await run(f, 3)
-    expect(f.commands[0].handler({ agent }).text).toMatch(/not guarded[\s\S]*compaction: paused/)
+    expect(await textOf(f.commands[0], agent)).toMatch(/not guarded[\s\S]*compaction: paused/)
   })
   it('hears the still-above-threshold log line even with checkCompactionConfig off', async () => {
     const f = fakeCtx(); apply(f.ctx, { checkCompactionConfig: false })
@@ -533,7 +641,7 @@ describe('pausing compaction that does not help', () => {
     const f = fakeCtx(); apply(f.ctx, {})
     await run(f, 3)
     f.listeners['session/disposed']({ id: 'session-abcdef1234' })
-    expect(f.commands[0].handler({ agent: fakeAgent() }).text).not.toMatch(/paused/)
+    expect(await textOf(f.commands[0], fakeAgent())).not.toMatch(/paused/)
   })
   it('a broken event never reaches the session', () => {
     const f = fakeCtx(); apply(f.ctx, {})

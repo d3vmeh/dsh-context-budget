@@ -1,10 +1,17 @@
 // Plain-language fixes for compaction config errors that dsh only writes to its in-memory log,
-// and for routes whose context window silently defaults to 1,000,000 tokens.
+// for routes whose context window silently defaults to 1,000,000 tokens, and for compaction that starts
+// long before the window is full.
 
 const DSH_DEFAULT_WINDOW = 1000000
 const FAILED = 'step compaction failed: '
 const DSH_DEFAULT_HEADROOM = 65536
-const PRESET_FILE = '~/.dsh/.agent-presets/<id>/agent.cordis.yml'
+const DSH_DEFAULT_RATIO = 0.8
+const DSH_DEFAULT_RETAIN = 0.16
+const DROP_RATIO = ' (and remove retainRatio from it if it has one)'
+const LEAST_ROOM = 2048   // below this, only a smaller maxTokens helps
+// Where the setting goes depends on the dsh version, and a wrong patch can empty a preset: too long for a message.
+const HOW_TO = 'https://github.com/d3vmeh/dsh-context-budget#changing-dshs-compaction-settings'
+const LONGEST_SUMMARY = 16384
 
 const target = (key) => {
   const slash = key.indexOf('/')
@@ -26,53 +33,97 @@ export function parseCompactionFailure(text) {
   return undefined
 }
 
-/** Headroom that leaves compaction room to work: dsh's own small-window example, or a quarter of what is left. */
+/** Headroom that leaves compaction room to work: an eighth of what is left, between 4096 and 16384. */
 export function suggestedHeadroom(window, reserved) {
   const room = window - reserved
-  // A quarter of the room keeps the trigger well above what compaction-basic retains (16% by default).
-  return room >= 16384 ? 4096 : Math.max(1, Math.floor(room / 4))
+  // On a tiny window, a quarter of the room keeps the trigger well above what compaction-basic retains (16% by default).
+  return room >= 16384 ? Math.min(16384, Math.max(4096, Math.floor(room / 8))) : Math.max(1, Math.floor(room / 4))
 }
 
-// dsh refuses a second modelPolicies entry for the same provider and model, so say "add or edit".
-const policy = (route, model, field, value, extra = '') => [
-  `  In the @deepseek-ai/dsh-compaction-basic row of your agent preset (${PRESET_FILE};`,
-  `  copy a shipped preset there first), add or edit the one entry for this provider and model${extra}:`,
+// dsh refuses a second modelPolicies entry for the same provider and model.
+const policy = (route, model, fields, extra = '') => [
+  `  Give dsh's compaction these settings (how: ${HOW_TO}).`,
+  `  If there is already an entry for this model, edit that one${extra}:`,
   `    modelPolicies:`,
   `      - provider: ${route}`,
   `        model: ${model}`,
-  `        ${field}: ${value}`,
+  ...Object.entries(fields).map(([field, value]) => `        ${field}: ${value}`),
 ]
+/** Without maxTokens, dsh would also use the headroom as the longest a summary can be. Give it the space that is free then. */
+const headroomFields = ({ window, reserved, ratio = DSH_DEFAULT_RATIO, retainTokens, retainRatio = DSH_DEFAULT_RETAIN }) => {
+  const headroomTokens = suggestedHeadroom(window, reserved)
+  const trigger = Math.floor(Math.min(window * ratio, window - reserved - headroomTokens))
+  const maxTokens = Math.min(LONGEST_SUMMARY, Math.max(headroomTokens, window - trigger - 1024))
+  const retain = retainTokens ?? Math.floor((window - reserved) * retainRatio)
+  // dsh refuses to keep as much as it compacts at.
+  return { headroomTokens, maxTokens, ...(retain >= trigger && { retainTokens: Math.floor(trigger / 2) }) }
+}
+const headroomPolicy = (p, fields = headroomFields(p)) => policy(p.route, p.model, fields, fields.retainTokens === undefined ? '' : DROP_RATIO)
 const MAXTOKENS_WHERE = `under that model in the existing "- id: llm-pi-ai" row of your profile's cordis.patch.yml (or in the agent preset, if it sets maxTokens itself)`
 
 /** The message for one parsed compaction config error. */
 export function compactionAdvice(p) {
   const name = `${p.route}/${p.model}`
-  if (p.kind === 'pressure') {
+  if (p.kind === 'pressure' && p.window - p.reserved >= LEAST_ROOM) {
     const lines = [
-      `context-budget: compaction is off for ${name}. Its ${p.window}-token window minus ${p.reserved} reserved for the reply minus ${p.headroom} compaction headroom leaves nothing, so the context will grow until the server refuses it.`,
+      `context-budget: compaction is off for ${name}. Its ${p.window}-token window${p.reserved > 0 ? ` minus ${p.reserved} reserved for the reply` : ''} minus ${p.headroom} compaction headroom leaves ${p.left === undefined ? 'nothing' : `${p.left}, less than the ${p.retain} it keeps after compacting`}, so the context will grow until the server refuses it.`,
     ]
     if (p.window - p.reserved < 8192) {
       lines.push(`  The reply reserve takes most of the window. The simplest fix is to lower the model's maxTokens to ${Math.floor(p.window / 4)} ${MAXTOKENS_WHERE}. Otherwise:`)
     }
-    return [...lines, ...policy(p.route, p.model, 'headroomTokens', suggestedHeadroom(p.window, p.reserved))].join('\n')
+    return [...lines, ...headroomPolicy(p)].join('\n')
   }
-  if (p.kind === 'message') {
+  if (p.kind === 'message' || p.kind === 'pressure') {
     const lowered = Math.floor(p.window / 4)
-    const lines = [`context-budget: compaction is off for ${name}. Its maxTokens (${p.reserved}) is as large as its ${p.window}-token window. Fix: lower the model's maxTokens to ${lowered} ${MAXTOKENS_WHERE}.`]
+    const lines = [`context-budget: compaction is off for ${name}. Its maxTokens (${p.reserved}) takes up all of its ${p.window}-token window. Fix: lower the model's maxTokens to ${lowered} ${MAXTOKENS_WHERE}.`]
     // dsh warns once per route per run, so name the next problem now if the default headroom would still not fit.
-    if (p.window - lowered - DSH_DEFAULT_HEADROOM <= 0) {
-      lines.push(`  The default 65,536-token compaction headroom will not fit this window either.`)
-      lines.push(...policy(p.route, p.model, 'headroomTokens', suggestedHeadroom(p.window, lowered)))
+    const headroom = p.headroom ?? DSH_DEFAULT_HEADROOM
+    const trigger = Math.min(p.window * (p.ratio ?? DSH_DEFAULT_RATIO), p.window - lowered - headroom)
+    if (trigger < p.window / 2 || trigger <= (p.retainTokens ?? (p.window - lowered) * (p.retainRatio ?? DSH_DEFAULT_RETAIN))) {
+      lines.push(`  The ${headroom}-token compaction headroom is too large for this window too.`)
+      lines.push(...headroomPolicy({ ...p, reserved: lowered }))
     }
     return lines.join('\n')
   }
   if (p.kind === 'retain') {
     return [
       `context-budget: compaction is off for ${name}. It is set to keep ${p.retain} tokens after compacting, but it only compacts at ${p.threshold}.`,
-      ...policy(p.route, p.model, 'retainTokens', Math.floor(p.threshold / 2), ' (and remove retainRatio from it if it has one)'),
+      ...policy(p.route, p.model, { retainTokens: Math.floor(p.threshold / 2) }, DROP_RATIO),
     ].join('\n')
   }
   return `context-budget: compaction is off for ${name}: dsh does not know its context window. Fix: add contextWindow (the server's real context size) to that model in the provider row that serves this route (for llm-pi-ai routes, under the model in the existing "- id: llm-pi-ai" row of your profile's cordis.patch.yml).`
+}
+
+/** The message for a model that dsh compacts too early. */
+function earlyAdvice(facts) {
+  const { route, model, window, reserved, headroom, ratio, trigger } = facts
+  const percent = (tokens) => Math.round((tokens / window) * 100)
+  const fields = headroomFields(facts)
+  const after = Math.floor(Math.min(window * ratio, window - reserved - fields.headroomTokens))
+  const lines = [`context-budget: dsh compacts ${route}/${model} at about ${trigger} tokens, when its ${window}-token window is only ${percent(trigger)}% full. It keeps ${reserved > 0 ? `${reserved} free for the reply (maxTokens) and another ${headroom}` : `${headroom} free`} as compaction headroom.`]
+  if (reserved > window / 4) lines.push(`  If you don't need replies that long, lower the model's maxTokens ${MAXTOKENS_WHERE}.`)
+  lines.push(...headroomPolicy(facts, fields), `  With that it would compact at about ${after} tokens (${percent(after)}%).`)
+  return lines.join('\n')
+}
+
+/**
+ * The one thing to change in how dsh compacts a model, or undefined when it is fine. Follows
+ * compaction-basic's resolveCompactSpec: trigger = min(window * ratio, window - reserved - headroom).
+ */
+export function checkSettings(facts) {
+  const { window, reserved, headroom, ratio, retainTokens, retainRatio } = facts
+  if (![reserved, headroom, ratio].every(Number.isFinite)) return undefined   // dsh 0.1 has no headroom
+  const off = (failure) => ({ kind: 'off', text: compactionAdvice({ ...facts, ...failure }) })
+  if (!Number.isFinite(window)) return off({ kind: 'capacity' })
+  if (reserved >= window) return off({ kind: 'message' })
+  const byRoom = window - reserved - headroom
+  if (byRoom <= 0) return off({ kind: 'pressure' })
+  const trigger = Math.floor(Math.min(window * ratio, byRoom))
+  const retain = retainTokens ?? Math.floor((window - reserved) * (retainRatio ?? 0))
+  const headroomDecides = byRoom < window * ratio
+  if (retain >= trigger) return off(headroomDecides ? { kind: 'pressure', left: trigger, retain } : { kind: 'retain', retain, threshold: trigger })
+  // Once the headroom is as small as suggested, only the reply reserve is left, and that is the user's choice.
+  return headroomDecides && trigger < window / 2 && headroom > suggestedHeadroom(window, reserved) ? { kind: 'early', text: earlyAdvice({ ...facts, trigger }) } : undefined
 }
 
 /** True when an llm-pi-ai model declares no window and dsh fell back to its 1,000,000 default. */

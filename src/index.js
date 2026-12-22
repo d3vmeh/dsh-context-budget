@@ -1,6 +1,6 @@
 import z from '@deepseek-ai/schemastery'
 import { toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
-import { compactionAdvice, isDefaultWindow, parseCompactionFailure, windowAdvice } from './config-check.js'
+import { checkSettings, compactionAdvice, isDefaultWindow, parseCompactionFailure, windowAdvice } from './config-check.js'
 import { PAUSED_CODE, createPause, pauseAdvice } from './pause.js'
 
 export const name = 'context-budget'
@@ -141,6 +141,8 @@ export function apply(ctx, config = {}, internals = {}) {
   const checking = config?.checkCompactionConfig !== false
   const relayed = new Set()    // route/model keys already explained
   const windowChecked = new Set()
+  const told = new Set()       // settings advice already printed
+  const checks = new Set()     // settings checks still running
   const pausing = config?.pauseFailedCompaction !== false
   const newPause = (own) => createPause({
     report: ({ provider, sessionId, reason }) => ctx.logger.info(pauseAdvice({ tag: `${provider} session=${shortId(sessionId)}`, reason, own })),
@@ -165,20 +167,64 @@ export function apply(ctx, config = {}, internals = {}) {
         const key = `${failure.kind}|${failure.route}/${failure.model}`
         if (relayed.has(key)) return
         relayed.add(key)
-        // Log outside the exporter call.
-        queueMicrotask(() => ctx.logger.info(compactionAdvice(failure)))
+        // The plugin's own check sees all settings, so it explains this better. Speak up only if it did not.
+        setTimeout(async () => {
+          await Promise.allSettled([...checks])
+          if (!told.has(`off|${failure.route}/${failure.model}`)) ctx.logger.info(compactionAdvice(failure))
+        }, internals.relayDelayMs ?? 200)
       }
     },
   })
 
   // A model that declares no contextWindow runs on dsh's 1,000,000 default, so compaction never starts.
+  function windowProblem(provider, model, info) {
+    const descriptors = ctx.get('settings')?.describe?.()
+    return isDefaultWindow({ descriptors, provider, model, resolvedWindow: info?.context?.contextWindow }) ? windowAdvice(provider, model) : undefined
+  }
   async function checkWindow(provider, model) {
     try {
-      const info = await ctx.llm.resolveModelInfo(provider, model)
-      const descriptors = ctx.get('settings')?.describe?.()
-      if (isDefaultWindow({ descriptors, provider, model, resolvedWindow: info?.context?.contextWindow })) {
-        ctx.logger.info(windowAdvice(provider, model))
-      }
+      const text = windowProblem(provider, model, await ctx.llm.resolveModelInfo(provider, model))
+      if (text !== undefined) ctx.logger.info(text)
+    } catch { /* the check is advice only */ }
+  }
+
+  // Web presets keep their engine in a private scope that agent.ctx cannot see; headless mounts it in the open.
+  const engineOf = (agent) => ctx.get('agentPresets')?.serviceFor(agent, 'compaction') ?? agent.ctx.get('compaction')
+
+  /** What this agent's compaction engine will do with its current model. Throws when that cannot be known. */
+  async function settingsOf(agent) {
+    const target = routedTarget(agent.session)
+    const config = engineOf(agent)?.config
+    if (target === undefined || config === undefined || config.auto === false) return undefined
+    const { provider, model } = target
+    const { maxTokens } = agent.session.requestHeader().config   // read before waiting: the model can change
+    const own = config.modelPolicies?.find((p) => p.provider === provider && p.model === model)
+    const info = await ctx.llm.resolveModelInfo(provider, model)
+    const retention = own?.retainTokens === undefined && own?.retainRatio === undefined ? config : own
+    const facts = {
+      route: provider,
+      model,
+      window: info?.context?.contextWindow,
+      reserved: maxTokens ?? info?.defaultMaxTokens ?? 0,
+      headroom: own?.headroomTokens ?? config.headroomTokens,   // unset on dsh 0.1, which has no headroom
+      ratio: own?.thresholdRatio ?? config.thresholdRatio,
+      retainTokens: retention.retainTokens,
+      retainRatio: retention.retainRatio,
+    }
+    return { facts, info, problem: checkSettings(facts) }
+  }
+
+  /** Print what is wrong with the compaction settings, once per model and settings. */
+  async function checkAgent(agent) {
+    try {
+      const { facts, problem } = await settingsOf(agent) ?? {}
+      if (problem === undefined) return
+      const name = `${facts.route}/${facts.model}`
+      const key = `${name}|${Object.values(facts).join('|')}`
+      if (told.has(key)) return
+      told.add(key)
+      told.add(`${problem.kind}|${name}`)
+      ctx.logger.info(problem.text)
     } catch { /* the check is advice only */ }
   }
 
@@ -277,8 +323,7 @@ export function apply(ctx, config = {}, internals = {}) {
   }
 
   async function compact(agent, view, signal) {
-    // Web presets keep their engine in a private scope that agent.ctx cannot see; headless mounts it in the open.
-    const compaction = ctx.get('agentPresets')?.serviceFor(agent, 'compaction') ?? agent.ctx.get('compaction')
+    const compaction = engineOf(agent)
     if (compaction === undefined) {
       if (!warnedNoCompaction.has(agent.id)) {
         warnedNoCompaction.add(agent.id)
@@ -303,6 +348,12 @@ export function apply(ctx, config = {}, internals = {}) {
   }
 
   ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
+    if (checking) {
+      // Not awaited: the step does not wait for advice.
+      const check = checkAgent(agent)
+      checks.add(check)
+      check.finally(() => checks.delete(check))
+    }
     try {
       if (!signal.aborted) {
         stepGen.set(String(agent.id), generation(agent))
@@ -323,6 +374,17 @@ export function apply(ctx, config = {}, internals = {}) {
   function pausedLine(agent) {
     if (dshPause.isPaused(agent.id)) return '\n  compaction: paused, it was not helping (/compact still works)'
     return ownPause.isPaused(agent.id) ? "\n  early compaction: paused, it was not helping (dsh's own still runs)" : ''
+  }
+
+  /** The settings advice for this session, worked out now. The desktop app has no terminal to print it to. */
+  async function settingsLines(agent) {
+    if (!checking) return ''
+    try {
+      const { facts, info, problem } = await settingsOf(agent) ?? {}
+      if (facts === undefined) return ''
+      const texts = [problem?.text, windowProblem(facts.route, facts.model, info)].filter(Boolean)
+      return texts.map((text) => `\n\n${text.replace('context-budget: ', '')}`).join('')
+    } catch { return '' }
   }
 
   function report(agent) {
@@ -347,6 +409,6 @@ export function apply(ctx, config = {}, internals = {}) {
   ctx.commands.register({
     name: 'context-budget',
     description: 'Show context budget measurements for this session',
-    handler: (invocation) => ({ kind: 'success', text: report(invocation.agent) + pausedLine(invocation.agent) }),
+    handler: async (invocation) => ({ kind: 'success', text: report(invocation.agent) + pausedLine(invocation.agent) + await settingsLines(invocation.agent) }),
   })
 }

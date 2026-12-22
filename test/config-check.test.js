@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { compactionAdvice, isDefaultWindow, parseCompactionFailure, suggestedHeadroom, windowAdvice } from '../src/config-check.js'
+import { checkSettings, compactionAdvice, isDefaultWindow, parseCompactionFailure, suggestedHeadroom, windowAdvice } from '../src/config-check.js'
 
 // Exact texts from dsh 0.3.0 dsh-compaction-basic, as logged: "step compaction failed: <message>; continuing the turn"
 const wrap = (m) => `step compaction failed: ${m}; continuing the turn`
@@ -27,8 +27,9 @@ describe('parseCompactionFailure', () => {
 })
 
 describe('suggestedHeadroom', () => {
-  it('is 4096 when there is room, a quarter of the room otherwise', () => {
-    expect(suggestedHeadroom(131072, 32768)).toBe(4096)
+  it('is an eighth of the room between 4096 and 16384, and a quarter of it on tiny windows', () => {
+    expect(suggestedHeadroom(131072, 32768)).toBe(12288)
+    expect(suggestedHeadroom(262144, 32768)).toBe(16384)
     expect(suggestedHeadroom(32768, 16384)).toBe(4096)
     expect(suggestedHeadroom(32768, 20000)).toBe(3192)
     expect(suggestedHeadroom(8192, 6144)).toBe(512)
@@ -57,11 +58,12 @@ describe('compactionAdvice', () => {
     expect(t.startsWith('context-budget: ')).toBe(true)
     expect(t).toContain('pin/pin-b')
     expect(t).toContain('compaction is off')
-    expect(t).toContain('one entry for this provider and model')
+    expect(t).toMatch(/already.*entry for this model.*edit/s)
     expect(t).toContain('- provider: pin\n')
     expect(t).toContain('model: pin-b\n')
     expect(t).toContain('headroomTokens: 4096')
-    expect(t).toContain('.agent-presets/<id>/agent.cordis.yml')
+    expect(t).not.toContain('.agent-presets')
+    expect(t).toContain('https://github.com/d3vmeh/dsh-context-budget#changing-dshs-compaction-settings')
     expect(t).not.toContain('maxTokens to')
   })
   it('pressure with maxTokens eating the window also suggests lowering maxTokens', () => {
@@ -85,6 +87,104 @@ describe('compactionAdvice', () => {
   it('capacity points at the row that serves the route', () => {
     expect(compactionAdvice(parseCompactionFailure(capacity))).toContain('contextWindow')
     expect(compactionAdvice(parseCompactionFailure(capacity))).toContain('serves this route')
+  })
+})
+
+describe('headroom advice keeps summaries long enough', () => {
+  // On dsh 0.2 and later headroomTokens is also the longest a summary can be, unless maxTokens is set next to it.
+  it('always sets maxTokens together with headroomTokens', () => {
+    for (const p of [{ window: 32768, reserved: 16384 }, { window: 131072, reserved: 120000 }, { window: 65536, reserved: 8192 }]) {
+      const t = compactionAdvice({ kind: 'pressure', route: 'r', model: 'm', headroom: 65536, ...p })
+      const [, headroom, maxTokens] = /headroomTokens: (\d+)\n\s+maxTokens: (\d+)/.exec(t).map(Number)
+      expect(maxTokens).toBeGreaterThanOrEqual(headroom)
+      expect(maxTokens).toBeLessThanOrEqual(p.reserved + headroom)
+    }
+    expect(compactionAdvice(parseCompactionFailure(message))).toMatch(/headroomTokens: 4096\n\s+maxTokens: 11264/)
+  })
+})
+
+describe('checkSettings', () => {
+  const base = { route: 'r', model: 'm', window: 131072, reserved: 32768, headroom: 65536, ratio: 0.8, retainRatio: 0.16 }
+  const check = (o = {}) => checkSettings({ ...base, ...o })
+  it('warns when headroom starts compaction before the window is half full, and says what the new setting gives', () => {
+    const { kind, text } = check()
+    expect(kind).toBe('early')
+    expect(text).toMatch(/^context-budget: dsh compacts r\/m at about 32768 tokens, when its 131072-token window is only 25% full/)
+    expect(text).toMatch(/headroomTokens: 12288\n\s+maxTokens: 16384/)
+    expect(text).toMatch(/about 86016 tokens \(66%\)/)
+    expect(text).not.toMatch(/lower the model's maxTokens/)
+  })
+  it('leaves the reply out when nothing is kept for it', () => {
+    const { text } = check({ window: 100000, reserved: 0 })
+    expect(text).toMatch(/It keeps 65536 free as compaction headroom\./)
+    expect(check({ window: 60000, reserved: 0 }).text).toMatch(/Its 60000-token window minus 65536 compaction headroom leaves nothing/)
+  })
+  it('also points at maxTokens when that takes a large part of the window', () => {
+    expect(check({ window: 262144, reserved: 131072 }).text).toMatch(/lower the model's maxTokens/)
+  })
+  it('is quiet from half the window on, and when the user chose a low ratio', () => {
+    expect(check({ window: 262144, reserved: 65536 })).toBeUndefined()
+    expect(check({ window: 262144, headroom: 16384, ratio: 0.45 })).toBeUndefined()
+  })
+  it('gives one message when headroom leaves less than compaction keeps', () => {
+    // dsh rejects this with a retainTokens error; a smaller retainTokens would make it compact at 6080 tokens.
+    const { kind, text } = check({ window: 88000, reserved: 16384 })
+    expect(kind).toBe('off')
+    expect(text).toMatch(/compaction is off for r\/m/)
+    expect(text).toMatch(/headroomTokens: 8952/)
+    expect(text).not.toMatch(/retainTokens:|dsh compacts/)
+  })
+  const fields = (text) => Object.fromEntries([...text.matchAll(/^ {8}(\w+): (\d+)$/gm)].map((m) => [m[1], Number(m[2])]))
+  it('lowers retainTokens too when the new trigger would still be below it', () => {
+    const first = check({ window: 32768, reserved: 16384, retainTokens: 16000 })
+    expect(fields(first.text)).toEqual({ headroomTokens: 4096, maxTokens: 16384, retainTokens: 6144 })
+    expect(first.text).toMatch(/remove retainRatio/)
+    const applied = check({ window: 32768, reserved: 16384, retainTokens: 16000, headroom: 4096 })
+    expect(applied.kind).toBe('off')
+    expect(fields(applied.text).retainTokens).toBe(6144)
+  })
+  it('solves the problem in one round', () => {
+    for (const ratio of [0.5, 0.8, 1]) for (const retain of [{ retainRatio: 0.16 }, { retainTokens: 16000 }, { retainTokens: 60000 }]) {
+      for (const window of [16384, 32768, 65536, 88000, 100000, 131072, 262144]) for (const reserved of [0, 4096, window / 4, window / 2, window, window * 2].map(Math.floor)) {
+        const settings = { window, reserved, ratio, retainRatio: undefined, ...retain }
+        const found = check(settings)
+        if (found === undefined) continue
+        const f = fields(found.text)
+        const lowered = /Fix: lower the model's maxTokens to (\d+)/.exec(found.text)
+        const after = { ...settings, ...(lowered && { reserved: Number(lowered[1]) }), ...(f.headroomTokens && { headroom: f.headroomTokens }), ...(f.retainTokens && { retainTokens: f.retainTokens, retainRatio: undefined }) }
+        const name = JSON.stringify(settings)
+        expect(check(after), name).toBeUndefined()
+        if (f.maxTokens) expect(Math.floor(Math.min(window * ratio, window - after.reserved - after.headroom)) + f.maxTokens, name).toBeLessThanOrEqual(window)
+      }
+    }
+  })
+  it('finds the settings dsh rejects, each with its own fix', () => {
+    expect(check({ window: 32768, reserved: 16384 })).toMatchObject({ kind: 'off', text: expect.stringMatching(/leaves nothing[\s\S]*headroomTokens: 4096/) })
+    expect(check({ window: 32768, reserved: 40000 })).toMatchObject({ kind: 'off', text: expect.stringMatching(/lower the model's maxTokens to 8192/) })
+    expect(check({ window: 262144, headroom: 16384, retainTokens: 230000 })).toMatchObject({ kind: 'off', text: expect.stringMatching(/retainTokens: 104857/) })
+    expect(check({ window: undefined })).toMatchObject({ kind: 'off', text: expect.stringMatching(/does not know its context window/) })
+  })
+  it('knows that dsh 0.1 has no headroom', () => {
+    expect(check({ headroom: undefined })).toBeUndefined()
+  })
+  it('never suggests something dsh would reject or that leaves no room for the summary', () => {
+    for (const window of [8192, 16384, 32768, 65536, 80000, 88000, 100000, 131072, 200000, 262144, 1048576]) {
+      for (const reserved of [0, 1024, window / 8, window / 4, window / 2, window * 0.9, window - 1].map(Math.floor)) {
+        const found = check({ window, reserved })
+        const m = /headroomTokens: (\d+)\n\s+maxTokens: (\d+)/.exec(found?.text ?? '')
+        if (!m) continue
+        const kept = /maxTokens to (\d+)/.exec(found.text) && !/Otherwise/.test(found.text) && found.kind === 'off' ? Math.min(reserved, Number(/maxTokens to (\d+)/.exec(found.text)[1])) : reserved
+        const [headroom, longest] = [Number(m[1]), Number(m[2])]
+        const trigger = Math.floor(Math.min(window * 0.8, window - kept - headroom))
+        const name = `${window}/${reserved}`
+        expect(trigger, name).toBeGreaterThan(Math.floor((window - kept) * 0.16))
+        expect(trigger + longest, name).toBeLessThanOrEqual(window)
+        expect(longest, name).toBeGreaterThanOrEqual(Math.min(headroom, 4096))
+      }
+    }
+  })
+  it('lets a summary be longer than a small headroom when there is space', () => {
+    expect(Number(/maxTokens: (\d+)/.exec(check({ window: 65000, reserved: 0 }).text)[1])).toBeGreaterThan(8000)
   })
 })
 
