@@ -371,25 +371,58 @@ export function apply(ctx, config = {}, internals = {}) {
     return next()
   })
 
-  function pausedLine(agent) {
-    if (dshPause.isPaused(agent.id)) return '\n  compaction: paused, it was not helping (/compact still works)'
-    return ownPause.isPaused(agent.id) ? "\n  early compaction: paused, it was not helping (dsh's own still runs)" : ''
-  }
-
   /** The settings advice for this session, worked out now. The desktop app has no terminal to print it to. */
-  async function settingsLines(agent) {
-    if (!checking) return ''
+  async function settingsNow(agent) {
+    const none = { checked: false, shorts: [], texts: [] }
+    if (!checking) return none
     try {
       const { facts, info, problem } = await settingsOf(agent) ?? {}
-      if (facts === undefined) return ''
-      const texts = [problem?.text, windowProblem(facts.route, facts.model, info)].filter(Boolean)
-      return texts.map((text) => `\n\n${text.replace('context-budget: ', '')}`).join('')
-    } catch { return '' }
+      if (facts === undefined) return none
+      let noWindow
+      try { noWindow = windowProblem(facts.route, facts.model, info) } catch { /* keep what was found */ }
+      return {
+        checked: Number.isFinite(facts.headroom),   // dsh 0.1 has none, so there is nothing to compare
+        shorts: [problem?.short, noWindow && 'it has no contextWindow'].filter(Boolean),
+        texts: [problem?.text, noWindow].filter(Boolean).map((text) => text.replace('context-budget: ', '')),
+      }
+    } catch { return none }
+  }
+
+  /** Only for a session that passed no limit. The speed limits need a measurement first. */
+  function withinLimits({ cfg, rate, lastTtftMs }) {
+    const unmeasured = (cfg.maxTtftMs !== undefined && lastTtftMs === undefined) || (cfg.maxColdPrefillMs !== undefined && rate === undefined)
+    if (!unmeasured) return 'Within your limits'
+    return cfg.hardCeilingTokens === undefined ? 'Speed not measured yet' : 'Within your token ceiling, speed not measured yet'
+  }
+
+  /** The web and desktop app show only the start of a command's output until it is clicked. */
+  function headline({ provider, model }, view, settings, paused) {
+    const parts = []
+    const hit = view === undefined ? undefined : evaluate(view.cfg, view.total, view.lastTtftMs, view.rate)
+    if (settings.shorts.length > 0) parts.push(`${settings.shorts.length} setting${settings.shorts.length === 1 ? '' : 's'} to fix for ${model}: ${settings.shorts.join(', ')}`)
+    if (hit !== undefined) parts.push(`Over your limit: ${hit.detail}`)
+    if (paused !== undefined) parts.push(paused)
+    if (parts.length === 0) {
+      if (view !== undefined) parts.push(withinLimits(view))
+      if (settings.checked) parts.push(`No compaction setting to fix for ${model}`)
+      else if (view === undefined) parts.push(`No limits are set for ${provider}`)
+    }
+    return `${parts.join('. ')}.`
+  }
+
+  async function fullReport(agent) {
+    const target = routedTarget(agent.session)
+    if (target === undefined) return 'Nothing to check yet. Send a message first.'
+    const settings = await settingsNow(agent)
+    const [paused, still] = dshPause.isPaused(agent.id) ? ['Compaction is paused, it was not helping', '/compact still works']
+      : ownPause.isPaused(agent.id) ? ['Early compaction is paused, it was not helping', "dsh's own compaction still runs"] : []
+    const first = headline(target, inspect(agent), settings, paused)
+    return [first, report(agent) + (paused === undefined ? '' : `\n  compaction: paused (${still})`), ...settings.texts].join('\n\n')
   }
 
   function report(agent) {
     const view = inspect(agent)
-    if (view === undefined) return "context-budget: this session's provider is not guarded (no providers entry)."
+    if (view === undefined) return 'No limits are set for this provider (it has no entry under providers), so its speed is not measured.'
     const { cfg, total, rate, samples, lastTtftMs, target } = view
     const meter = meterFor(target.provider)
     const trip = (cond) => (cond ? '   [TRIP]' : '')
@@ -409,6 +442,6 @@ export function apply(ctx, config = {}, internals = {}) {
   ctx.commands.register({
     name: 'context-budget',
     description: 'Show context budget measurements for this session',
-    handler: async (invocation) => ({ kind: 'success', text: report(invocation.agent) + pausedLine(invocation.agent) + await settingsLines(invocation.agent) }),
+    handler: async (invocation) => ({ kind: 'success', text: await fullReport(invocation.agent) }),
   })
 }

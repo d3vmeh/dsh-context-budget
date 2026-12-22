@@ -113,7 +113,7 @@ function earlyAdvice(facts) {
 export function checkSettings(facts) {
   const { window, reserved, headroom, ratio, retainTokens, retainRatio } = facts
   if (![reserved, headroom, ratio].every(Number.isFinite)) return undefined   // dsh 0.1 has no headroom
-  const off = (failure) => ({ kind: 'off', text: compactionAdvice({ ...facts, ...failure }) })
+  const off = (failure) => ({ kind: 'off', short: 'compaction is off', text: compactionAdvice({ ...facts, ...failure }) })
   if (!Number.isFinite(window)) return off({ kind: 'capacity' })
   if (reserved >= window) return off({ kind: 'message' })
   const byRoom = window - reserved - headroom
@@ -123,7 +123,12 @@ export function checkSettings(facts) {
   const headroomDecides = byRoom < window * ratio
   if (retain >= trigger) return off(headroomDecides ? { kind: 'pressure', left: trigger, retain } : { kind: 'retain', retain, threshold: trigger })
   // Once the headroom is as small as suggested, only the reply reserve is left, and that is the user's choice.
-  return headroomDecides && trigger < window / 2 && headroom > suggestedHeadroom(window, reserved) ? { kind: 'early', text: earlyAdvice({ ...facts, trigger }) } : undefined
+  if (!headroomDecides || trigger >= window / 2 || headroom <= suggestedHeadroom(window, reserved)) return undefined
+  return {
+    kind: 'early',
+    short: `dsh compacts it when its window is only ${Math.round((trigger / window) * 100)}% full`,
+    text: earlyAdvice({ ...facts, trigger }),
+  }
 }
 
 /** True when an llm-pi-ai model declares no window and dsh fell back to its 1,000,000 default. */

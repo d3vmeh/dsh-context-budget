@@ -309,7 +309,7 @@ describe('/context-budget command and exporter', () => {
   it('reports an unconfigured provider and missing samples', async () => {
     const { ctx, commands } = setup({ p: { hardCeilingTokens: 100 } })
     ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 5, nodes: [] })
-    expect(await textOf(commands[0], fakeAgent({ provider: 'other' }))).toMatch(/not guarded/)
+    expect(await textOf(commands[0], fakeAgent({ provider: 'other' }))).toMatch(/No limits are set for this provider/)
     expect(await textOf(commands[0], fakeAgent())).toMatch(/no samples yet/)
   })
 
@@ -482,7 +482,7 @@ describe('compaction that starts too early', () => {
   })
   it('gives the same answer in /context-budget, for the desktop app without a terminal', async () => {
     const f = start()
-    expect(await textOf(f.commands[0], f.agent)).toMatch(/not guarded[\s\S]*dsh compacts p\/m at about 32768/)
+    expect(await textOf(f.commands[0], f.agent)).toMatch(/No limits are set[\s\S]*dsh compacts p\/m at about 32768/)
     expect(await textOf(f.commands[0], f.agent)).not.toMatch(/\n\s*context-budget: dsh/)
   })
   it("reads each session's own preset, so a fixed one is shown as fixed", async () => {
@@ -545,6 +545,68 @@ describe('compaction that starts too early', () => {
   })
 })
 
+describe('first line of /context-budget', () => {
+  // The web and desktop app show only this line until it is clicked.
+  const policy = (extra = {}) => ({ auto: true, headroomTokens: 65536, thresholdRatio: 0.8, retainRatio: 0.16, modelPolicies: [], ...extra })
+  async function firstLine({ config = policy(), plugin = {}, window = 131072, maxTokens = 32768, undeclared = false, total = 100, pause = false, header = true, broken = false } = {}) {
+    const f = fakeCtx({ totalTokens: total, nodes: [] })
+    f.ctx.llm = { resolveModelInfo: async () => ({ context: { contextWindow: window } }) }
+    f.services.agentPresets = { serviceFor: () => ({ config: config ?? undefined }) }
+    if (undeclared) f.services.settings = { describe: () => [{ ns: 'llm-pi-ai', value: { providers: { p: { models: [{ id: 'm' }] } } } }] }
+    if (broken) f.services.settings = { describe: () => { throw new Error('x') } }
+    apply(f.ctx, plugin)
+    const agent = fakeAgent()
+    agent.session.requestHeader = () => (header ? { config: { provider: 'p', model: 'm', maxTokens } } : undefined)
+    if (pause) {
+      const send = (type, data = {}) => f.listeners['session/event']({ id: agent.id }, { type, data })
+      const request = async (purpose) => { for await (const _ of f.listeners['llm/stream']({ provider: 'p', model: 'm', purpose, sessionId: agent.id, messages: [{ role: 'user', content: 'h'.repeat(500) }, { role: 'user', content: 'x' }] }, async function* () { yield finish })) { /* drain */ } }
+      for (let i = 0; i < 3; i += 1) { send('compaction/start', { turn: 1 }); await request('compaction'); send('compaction/end', { turn: 1, error: 'summary is not smaller than the shadowed content (3 >= 2)' }); send('step/start'); await request(); send('step/end') }
+    }
+    const text = await textOf(f.commands[0], agent)
+    return { first: text.split('\n')[0], text }
+  }
+  const fine = { window: 262144 }
+  it('names a setting that needs fixing', async () => {
+    expect((await firstLine()).first).toBe('1 setting to fix for m: dsh compacts it when its window is only 25% full.')
+    expect((await firstLine({ window: 32768, maxTokens: 16384 })).first).toBe('1 setting to fix for m: compaction is off.')
+    expect((await firstLine({ window: 1000000, undeclared: true })).first).toBe('1 setting to fix for m: it has no contextWindow.')
+  })
+  it('names a limit that was passed and a pause', async () => {
+    const plugin = { providers: { p: { hardCeilingTokens: 50 } } }
+    expect((await firstLine({ ...fine, plugin })).first).toBe('Over your limit: 100 tokens > ceiling 50.')
+    expect((await firstLine({ ...fine, pause: true })).first).toBe('Compaction is paused, it was not helping.')
+    expect((await firstLine({ plugin, pause: true })).first).toBe('1 setting to fix for m: dsh compacts it when its window is only 25% full. Over your limit: 100 tokens > ceiling 50. Compaction is paused, it was not helping.')
+  })
+  it('gives the all-clear only after it has checked', async () => {
+    expect((await firstLine(fine)).first).toBe('No compaction setting to fix for m.')
+    expect((await firstLine({ ...fine, plugin: { providers: { p: { hardCeilingTokens: 500 } } } })).first).toBe('Within your limits. No compaction setting to fix for m.')
+    // Switched off, another engine, no automatic compaction, dsh 0.1 (no headroom).
+    for (const o of [{ plugin: { checkCompactionConfig: false } }, { config: null }, { config: policy({ auto: false }) }, { config: policy({ headroomTokens: undefined }) }]) {
+      expect((await firstLine({ ...fine, ...o })).first).toBe('No limits are set for p.')
+    }
+  })
+  it('says that a new session has nothing to check yet', async () => {
+    for (const plugin of [{}, { providers: { p: { hardCeilingTokens: 50 } } }]) {
+      expect((await firstLine({ plugin, header: false })).text).toBe('Nothing to check yet. Send a message first.')
+    }
+  })
+  it('does not call something within a limit that was not measured', async () => {
+    const at = (p) => firstLine({ ...fine, plugin: { providers: { p } } }).then((r) => r.first)
+    expect(await at({ maxColdPrefillMs: 1000 })).toBe('Speed not measured yet. No compaction setting to fix for m.')
+    expect(await at({ maxTtftMs: 1000 })).toBe('Speed not measured yet. No compaction setting to fix for m.')
+    expect(await at({ hardCeilingTokens: 500, maxTtftMs: 1000 })).toBe('Within your token ceiling, speed not measured yet. No compaction setting to fix for m.')
+  })
+  it('keeps a problem it found when another check fails', async () => {
+    expect((await firstLine({ broken: true })).first).toMatch(/^1 setting to fix for m/)
+  })
+  it('keeps the full report below, without saying things twice', async () => {
+    const { text } = await firstLine()
+    expect(text).toMatch(/\n\n.*No limits are set for this provider/s)
+    expect(text).toMatch(/dsh compacts p\/m at about 32768 tokens/)
+    expect((await firstLine({ ...fine, pause: true })).text).toMatch(/\/compact still works/)
+  })
+})
+
 describe('pausing compaction that does not help', () => {
   const messages = [{ role: 'system', content: 's' }, { role: 'user', content: 'h'.repeat(500) }, { role: 'user', content: 'summarize' }]
   const drainStream = async (it) => { const out = []; for await (const c of it) out.push(c); return out }
@@ -586,7 +648,7 @@ describe('pausing compaction that does not help', () => {
     const agent = fakeAgent()
     expect(await textOf(f.commands[0], agent)).not.toMatch(/paused/)
     await run(f, 3)
-    expect(await textOf(f.commands[0], agent)).toMatch(/not guarded[\s\S]*compaction: paused/)
+    expect(await textOf(f.commands[0], agent)).toMatch(/No limits are set[\s\S]*compaction: paused/)
   })
   it('hears the still-above-threshold log line even with checkCompactionConfig off', async () => {
     const f = fakeCtx(); apply(f.ctx, { checkCompactionConfig: false })
