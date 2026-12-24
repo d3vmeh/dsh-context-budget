@@ -458,6 +458,25 @@ describe('compaction that starts too early', () => {
     expect(f.said()).toHaveLength(1)
     expect(f.said()[0]).toMatch(/p\/m at about 32768 tokens/)
   })
+  it('leaves the size of summaries alone when another model writes them', async () => {
+    const other = { summarizationProvider: 'q', summarizationModel: 'big' }
+    for (const config of [policy({ headroomTokens: 4096, retainTail: false, minSummaryTokens: 16384, ...other }), policy({ headroomTokens: 4096, retainTail: false, minSummaryTokens: 16384, summarizationProvider: '', modelPolicies: [{ provider: 'p', model: 'm', ...other }] })]) {
+      const f = start({ window: 32768, maxTokens: 4096, config })
+      await f.step()
+      expect(f.said()).toHaveLength(0)
+    }
+    const same = start({ window: 32768, maxTokens: 4096, config: policy({ headroomTokens: 4096, retainTail: false, minSummaryTokens: 16384, summarizationProvider: '' }) })
+    await same.step()
+    expect(same.said()).toHaveLength(1)
+  })
+  it('reads what dsh 0.4 added: the least a summary needs, and that no messages are kept after it', async () => {
+    const small = { provider: 'p', model: 'm', headroomTokens: 4096, retainTail: false, retainRatio: 0.9, minSummaryTokens: 7168 }
+    const f = start({ window: 32768, maxTokens: 4096, config: policy({ retainTail: false, minSummaryTokens: 16384, modelPolicies: [small] }) })
+    await f.step()
+    expect(f.said()).toHaveLength(1)
+    expect(f.said()[0]).toMatch(/leave the oldest messages out of the summary\. It wants room for a summary of 7168/)
+    expect(f.said()[0]).toMatch(/minSummaryTokens: 3072$/)
+  })
   it("uses the model's own policy and the default reply reserve", async () => {
     const own = start({ config: policy({ modelPolicies: [{ provider: 'p', model: 'm', headroomTokens: 4096 }] }) })
     await own.step()

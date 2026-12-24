@@ -214,8 +214,10 @@ export function apply(ctx, config = {}, internals = {}) {
       reserved: maxTokens ?? info?.defaultMaxTokens ?? 0,
       headroom: own?.headroomTokens ?? config.headroomTokens,   // unset on dsh 0.1, which has no headroom
       ratio: own?.thresholdRatio ?? config.thresholdRatio,
-      retainTokens: retention.retainTokens,
-      retainRatio: retention.retainRatio,
+      // dsh 0.4 only keeps messages after the summary when asked to
+      ...((own?.retainTail ?? config.retainTail) === false ? { retainTokens: 0 } : { retainTokens: retention.retainTokens, retainRatio: retention.retainRatio }),
+      // Since dsh 0.4. It counts in the window of the model that writes the summary.
+      minSummary: (own?.summarizationProvider ?? config.summarizationProvider) ? undefined : own?.minSummaryTokens ?? config.minSummaryTokens,
     }
     return { facts, info, problem: checkSettings(facts) }
   }

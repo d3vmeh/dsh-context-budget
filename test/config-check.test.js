@@ -188,6 +188,59 @@ describe('checkSettings', () => {
   })
 })
 
+describe('dsh 0.4 leaves old messages out of a summary that has too little room', () => {
+  const base = { route: 'r', model: 'm', window: 32768, reserved: 4096, headroom: 4096, ratio: 0.8, retainTokens: 0, minSummary: 7168 }
+  const check = (o = {}) => checkSettings({ ...base, ...o })
+  // dsh 0.4: a summary needs 4/3 of minSummaryTokens free, and 131072 more than that is not reached here
+  const needs = (min) => Math.ceil(min * 4 / 3)
+  it('warns about settings that fit dsh 0.3, and gives the one line to add', () => {
+    const { kind, short, text } = check()
+    expect(kind).toBe('shortened')
+    expect(short).toBe('dsh can leave the oldest messages out of its summaries')
+    expect(text).toMatch(/^context-budget: when dsh compacts r\/m, it can leave the oldest messages out of the summary\. It wants room for a summary of 7168 tokens \(minSummaryTokens\), and there is not enough at that point\./)
+    expect(text).toMatch(/model: m\n\s+minSummaryTokens: 3072$/)
+  })
+  it('says nothing on older versions, which have no such setting', () => {
+    expect(check({ minSummary: undefined })).toBeUndefined()
+    expect(checkSettings({ ...base, headroom: 65536, minSummary: undefined }).text).not.toMatch(/minSummaryTokens/)
+  })
+  it('is quiet when there is room', () => {
+    expect(check({ minSummary: 3072 })).toBeUndefined()
+    expect(check({ window: 262144, headroom: 65536, reserved: 32768, minSummary: 16384 })).toBeUndefined()
+  })
+  it('is quiet when a summary just fits', () => {
+    // the advice of 0.5.0 for a 128K window: 26214 free, 21846 plus the instruction needed
+    expect(check({ window: 131072, reserved: 8192, headroom: 15360, minSummary: 16384 })).toBeUndefined()
+    expect(check({ minSummary: 5952 })).toBeUndefined()      // 7936 of 8192
+    expect(check({ minSummary: 6000 })?.kind).toBe('shortened')
+  })
+  it('counts the messages dsh keeps after the summary as room, because they are not part of the request', () => {
+    expect(check({ minSummary: 5500, headroom: 4096, retainTokens: 4000 })).toBeUndefined()
+    expect(check({ minSummary: 7168, headroom: 4096, retainTokens: 1000 })?.kind).toBe('shortened')
+    expect(check({ minSummary: 7168, headroom: 4096, retainTokens: 4000 })).toBeUndefined()
+  })
+  it('never leaves a minimum above the maxTokens it suggests', () => {
+    expect(check({ window: 131072, reserved: 32768, headroom: 65536, minSummary: 20000 }).text).toMatch(/maxTokens: 16384\n\s+minSummaryTokens: 16384/)
+  })
+  it('adds the setting to its other advice only when dsh would need it', () => {
+    expect(check({ headroom: 65536, minSummary: 16384 }).text).toMatch(/headroomTokens: 4096\n\s+maxTokens: 7168\n\s+minSummaryTokens: 3072/)
+    expect(check({ window: 131072, reserved: 32768, headroom: 65536, minSummary: 16384 }).text).not.toMatch(/minSummaryTokens/)
+  })
+  it('always suggests settings that leave room for the whole history plus some growth', () => {
+    for (const window of [16384, 32768, 40960, 65536, 100000, 131072, 200000, 262144]) for (const reserved of [0, 2048, 4096, 8192, 16384, 32768]) for (const headroom of [65536, 16384, 4096]) for (const minSummary of [16384, 4096]) {
+      const found = checkSettings({ ...base, window, reserved, headroom, minSummary })
+      if (found === undefined || reserved >= window) continue
+      const value = (name) => Number(new RegExp(`${name}: (\\d+)`).exec(found.text)?.[1] ?? NaN)
+      if (Number.isNaN(value('headroomTokens')) && Number.isNaN(value('minSummaryTokens'))) continue
+      const kept = /lower the model's maxTokens to (\d+)/.exec(found.text), used = kept && found.text.includes('takes up all of') ? Number(kept[1]) : reserved
+      const trigger = Math.min(window * 0.8, window - used - (value('headroomTokens') || headroom))
+      const min = value('minSummaryTokens') || Math.min(16384, value('maxTokens') || 16384)
+      expect(needs(min), JSON.stringify({ window, reserved, headroom, minSummary, text: found.text })).toBeLessThanOrEqual((window - trigger) * 0.75)
+      if (value('maxTokens')) expect(min).toBeLessThanOrEqual(value('maxTokens'))
+    }
+  })
+})
+
 describe('isDefaultWindow', () => {
   const d = (route) => [{ ns: 'llm-pi-ai', value: { providers: { pin: route } } }]
   it('is true only for an undeclared model at exactly 1,000,000', () => {
