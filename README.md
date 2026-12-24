@@ -85,9 +85,10 @@ dsh's own compaction has default settings that don't always work for local model
 
 - **Compaction never runs because the window is too small.** dsh keeps 65,536 tokens free as headroom, on top of the space for the reply (the model's `maxTokens`). On a 32K or 64K window that leaves nothing, so dsh turns compaction off and only notes it in its internal log. The same can happen on windows up to around 110K, depending on `maxTokens`.
 - **Compaction starts too early.** On a larger window the same headroom can make dsh compact long before it needs to. For example, with a 131K window and `maxTokens: 32768` it starts at about 32K tokens, when the window is only 25% full. You get this message when compaction would start before the window is half full.
+- **Old messages go missing from summaries (dsh 0.4).** dsh 0.4 wants a certain amount of free space for writing a summary (`minSummaryTokens`). On a small window there may not be that much, and then it leaves the oldest messages out of the summary without telling you. The plugin gives you a value that fits your window.
 - **The model has no `contextWindow`.** dsh then assumes 1,000,000 tokens and waits for a limit your server never reaches. The plugin prints the line to add under that model in your profile's existing `- id: llm-pi-ai` row.
 
-The first two show up at the second step of a session, or whenever you type `/context-budget` after that. To turn these messages off, set `checkCompactionConfig: false` on `context-budget`.
+The first three show up at the second step of a session, or whenever you type `/context-budget` after that. To turn these messages off, set `checkCompactionConfig: false` on `context-budget`.
 
 ## Changing dsh's compaction settings
 
@@ -103,9 +104,11 @@ modelPolicies:
 
 `maxTokens` here is the longest a summary can be. If you leave it out, dsh uses `headroomTokens` for that too, and a small headroom would cut your summaries off.
 
+On dsh 0.4 you may also get a `minSummaryTokens` line. Only add it there. Older versions don't know that setting, and you couldn't start a session with that preset anymore.
+
 Where these lines go depends on your dsh version.
 
-**dsh 0.2 and 0.3, web and desktop.** Compaction is part of each agent preset, so you need your own copy of a preset. If you already have one in your `cordis.patch.yml`, you only need steps 3 and 4.
+**dsh 0.2 and later, web and desktop.** Compaction is part of each agent preset, so you need your own copy of a preset. If you already have one in your `cordis.patch.yml`, you only need steps 3 and 4.
 
 1. Open the `standard` preset for your version on GitHub, for example [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.3.0-rc.4/packages/bundle/web-app/presets/standard.patch.yml), and copy the whole file to the end of `~/.dsh/profiles/web/cordis.patch.yml` (`profiles/desktop` for the desktop app).
 2. In your copy, change `id: preset-standard` to `id: preset-local` and `id: standard` to `id: local`, and add `name: Local` below that.
