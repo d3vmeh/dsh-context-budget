@@ -14,7 +14,7 @@ Before every agent step, for each guarded provider route:
 | Observed slowness | `maxTtftMs` | the last reply on this context took longer than this before its first token |
 | Predicted slowness | `maxColdPrefillMs` | context size divided by the measured prefill rate exceeds this (the wait if the server's prompt cache were lost) |
 
-Any configured check can be tripped. If you leave the check unset, it is skipped. The prefill rate is measured on every model request from the time to the first chunk and the uncached prompt tokens the server reported.
+Any configured check can be tripped. If you leave the check unset, it is skipped. The prefill rate is measured per model, on each request of the chat, from the time to the first chunk and the uncached prompt tokens the server reported.
 
 ## Install
 
@@ -44,10 +44,10 @@ Check the composed config with `dsh --profile web --dump-config` (this doesn't w
 
 ## What it does when a check trips
 
-- `warn`: prints one line to the dsh terminal, naming the check and the current values, as well as an estimate of what compacting now would cost:
+- `warn`: prints one line to the dsh terminal (on stderr), naming the check and the current values, as well as an estimate of what compacting now would cost:
 
   ```
-  context-budget: llamacpp session=d1e4be82 predicted: cold prefill 37.2 min > 10.0 min (152340 tokens, rate 68 tok/s, compacting now ~41.2 min)
+  context-budget: llamacpp session=d1e4be82 predicted: cold prefill 24.1 min > 10.0 min (98200 tokens, rate 68 tok/s, compacting now ~30.0 min)
   ```
 
 - `compact`: prints the same line, then asks dsh's compaction engine to summarize everything except the system prompt and the most recent `retainTokens`, cut at a tool-call boundary. The outcome is printed too (`compacted N items (~T tokens)` or `compaction failed: ...; continuing`). The step always continues.
@@ -65,13 +65,13 @@ Over your limit: 152340 tokens > ceiling 110000.
 
 context-budget (llamacpp / qwen3.8-long)
   context: 152340 tokens   ceiling 110000   [TRIP]
-  last ttft: 41 s   limit 180 s
+  last ttft: 124 s   limit 180 s
   measured rate: 68 tok/s (3 samples)
-    3 min ago   8400 tok in 37 s   cold
-    12 min ago   2100 tok in 8 s   warm
-    41 min ago   12800 tok in 55 s   cold
-  predicted cold: 37.3 min   limit 10.0 min   [TRIP]
-  compact now: ~41.2 min   (retain 24000)
+    3 min ago   8400 tok in 124 s   cold
+    12 min ago   2100 tok in 31 s   warm
+    41 min ago   12800 tok in 188 s   cold
+  predicted cold: 37.4 min   limit 10.0 min   [TRIP]
+  compact now: ~43.3 min   (retain 24000)
   action: warn
 ```
 
@@ -185,7 +185,9 @@ While dsh's compaction is paused, the context can grow past the point where dsh 
 
 - Works with any provider dsh streams from since nothing talks to the model server directly. Measurements come from dsh's own usage reports and wall-clock timing.
 - The plugin runs beside dsh's `compaction-basic`, which keeps its own threshold. Setting a per-model `thresholdRatio` there gives you a static ceiling with no plugin. The plugin adds the measured checks and the cost estimate.
-- Compaction summary requests are not measured, and an observed slow reply is forgotten once the context has been rewritten so one compaction does not trigger another.
+- Only the chat's own requests are measured, not summaries or chat titles. The first reply after a compaction is not held against `maxTtftMs`, because the server reads the new context from the start once, so one compaction does not trigger another. The same goes for the reply after dsh shortens old tool results early in the chat.
+- The rate is kept per model, so two models on one route don't mix. Time a request spends waiting in dsh-llm-gate's queue is not counted (from dsh-llm-gate 0.2.1), and a request that is stopped or refused before the server answers is not counted at all.
+- If compaction was paused while you were on one model and you then switch to another, the first try to switch can fail with a message about the pause. Try again, and the compaction for the switch runs for real.
 - If the session's agent preset has no compaction engine, `compact` behaves as `warn` (logged once per session).
 - Log lines are printed only when a check trips, a compaction setting needs fixing or compaction is paused. Otherwise the plugin prints nothing.
 
