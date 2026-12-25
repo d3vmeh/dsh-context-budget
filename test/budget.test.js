@@ -16,7 +16,7 @@ function fakeCtx(measurement = { totalTokens: 0, nodes: [] }) {
     tokenMeter: { measure: vi.fn(() => measurement) },
     commands: { register: vi.fn((def) => { commands.push(def) }) },
   }
-  return { ctx, services, listeners, commands, measurement }
+  return { ctx, services, listeners, commands, measurement, dispose: () => { for (const d of disposers.splice(0)) d?.() } }
 }
 
 function fakeAgent({ provider = 'p', id = 'session-abcdef1234', nodes = [1], compaction = { compactRegion: vi.fn(async () => ({ shadowedSeqs: [1], shadowedTokenCount: 5 })) } } = {}) {
@@ -145,7 +145,7 @@ describe('llm/stream measurement', () => {
   it('records rate from ttft and uncached tokens, passes chunks through', async () => {
     const { streamL, stepL, now, ctx } = setup({ p: { maxColdPrefillMs: 1 } })
     const chunks = [{ type: 'text-delta', text: 'x' }, usage(5000, 1000), finish]
-    const out = await stream(streamL, { provider: 'p', sessionId: 's1' }, chunks, 2000, now)
+    const out = await stream(streamL, { provider: 'p', model: 'm', sessionId: 's1' }, chunks, 2000, now)
     expect(out).toEqual(chunks)
     ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 10, nodes: [] })
     await stepL({ agent: fakeAgent({ id: 's1' }), signal: signal() }, next)
@@ -155,7 +155,7 @@ describe('llm/stream measurement', () => {
   it('ignores unlisted providers and streams without usage', async () => {
     const { streamL, stepL, now, ctx } = setup({ p: { maxColdPrefillMs: 1 } })
     await stream(streamL, { provider: 'other' }, [finish], 5000, now)
-    await stream(streamL, { provider: 'p' }, [finish], 5000, now)
+    await stream(streamL, { provider: 'p', model: 'm' }, [finish], 5000, now)
     ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 1e9, nodes: [] })
     await stepL({ agent: fakeAgent(), signal: signal() }, next)
     expect(ctx.logger.info).not.toHaveBeenCalled()
@@ -163,7 +163,7 @@ describe('llm/stream measurement', () => {
 
   it('does not measure compaction summary requests', async () => {
     const { streamL, stepL, now, ctx } = setup({ p: { maxTtftMs: 1000, maxColdPrefillMs: 1 } })
-    await stream(streamL, { provider: 'p', sessionId: 'session-abcdef1234', purpose: 'compaction' }, [usage(5000, 0), finish], 9000, now)
+    await stream(streamL, { provider: 'p', model: 'm', sessionId: 'session-abcdef1234', purpose: 'compaction' }, [usage(5000, 0), finish], 9000, now)
     ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 1e9, nodes: [] })
     await stepL({ agent: fakeAgent(), signal: signal() }, next)
     expect(ctx.logger.info).not.toHaveBeenCalled()
@@ -171,20 +171,182 @@ describe('llm/stream measurement', () => {
 
   it('uses inputTokens as the uncached count without subtracting cache reads', async () => {
     const { streamL, now, ctx, commands } = setup({ p: { maxColdPrefillMs: 1 } })
-    await stream(streamL, { provider: 'p', sessionId: 's1' }, [usage(5000, 3000), finish], 2000, now)
+    await stream(streamL, { provider: 'p', model: 'm', sessionId: 's1' }, [usage(5000, 3000), finish], 2000, now)
     ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 1, nodes: [] })
     expect(await textOf(commands[0], fakeAgent())).toMatch(/measured rate: 2500 tok\/s/)
   })
 
+  it('keeps the speed of each model apart on a route that serves several', async () => {
+    const { streamL, stepL, now, ctx, commands } = setup({ p: { maxColdPrefillMs: 600000 } })
+    for (let i = 0; i < 8; i += 1) await stream(streamL, { provider: 'p', model: 'small-fast', sessionId: 's-small' }, [usage(5000, 0), finish], 5000, now)   // 1000 tok/s
+    ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 100000, nodes: [] })
+    expect(await textOf(commands[0], fakeAgent())).toMatch(/measured rate: no samples yet/)
+    await stream(streamL, { provider: 'p', model: 'm', sessionId: 'session-abcdef1234' }, [usage(7000, 0), finish], 100000, now)   // 70 tok/s
+    await stepL({ agent: fakeAgent(), signal: signal() }, next)
+    expect(ctx.logger.info.mock.calls.at(-1)[0]).toMatch(/predicted: cold prefill 23\.8 min > 10\.0 min/)
+  })
+
+  it('does not take a title request, or any other side request, for the reply of the chat', async () => {
+    const { streamL, stepL, now, ctx, commands } = setup({ p: { maxTtftMs: 30000 } })
+    const agent = fakeAgent()
+    await stepL({ agent, signal: signal() }, next)
+    await stream(streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [usage(2000, 0), finish], 4000, now)
+    // dsh asks for a title with the chat's session id; on one slot it waits behind the reply
+    await stream(streamL, { provider: 'p', model: 'm', sessionId: agent.id, purpose: 'session-title' }, [usage(2000, 0), finish], 45000, now)
+    await stepL({ agent, signal: signal() }, next)
+    expect(ctx.logger.info).not.toHaveBeenCalled()
+    expect(await textOf(commands[0], agent)).toMatch(/\(1 sample\)/)
+  })
+
+  it('counts the wait for the server only from when dsh-llm-gate let the request go', async () => {
+    const { streamL, stepL, now, ctx, commands } = setup({ p: { maxTtftMs: 180000 } })
+    const agent = fakeAgent()
+    await stepL({ agent, signal: signal() }, next)
+    const options = { provider: 'p', model: 'm', sessionId: agent.id }
+    // context-budget was installed first, so the gate holds the request inside next(): 8 minutes queued, 20 s to the first token
+    async function* gated() { now.t += 480000; (globalThis[Symbol.for('dsh-llm-gate.dispatched')] ??= new WeakMap()).set(options, now.t); now.t += 20000; yield usage(6000, 0); yield finish }
+    for await (const c of streamL(options, gated)) void c
+    await stepL({ agent, signal: signal() }, next)
+    expect(ctx.logger.info).not.toHaveBeenCalled()
+    expect(await textOf(commands[0], agent)).toMatch(/last ttft: 20 s/)
+    expect(await textOf(commands[0], agent)).toMatch(/measured rate: 300 tok\/s/)
+  })
+
+  it('does not hold the one slow reply after a /compact against maxTtftMs', async () => {
+    const f = setup({ p: { maxTtftMs: 180000 } })
+    const agent = fakeAgent({ nodes: [1, 2, 3, 4, 5, 6] })
+    await f.stepL({ agent, signal: signal() }, next)
+    // /compact between turns: a summary took the place of most messages, and the server reads it once from the start
+    agent.session.surface.nodes = [9, 5, 6]
+    agent.session.surface.replaceGeneration = 1
+    await f.stepL({ agent, signal: signal() }, next)
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [finish], 200000, f.now)
+    await f.stepL({ agent, signal: signal() }, next)
+    expect(f.ctx.logger.info).not.toHaveBeenCalled()
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [finish], 200000, f.now)
+    await f.stepL({ agent, signal: signal() }, next)
+    expect(f.ctx.logger.info.mock.calls.map(([line]) => line).join('\n')).toMatch(/observed: last ttft 200 s/)
+  })
+  it('keeps that allowance when the first try after the compaction fails and dsh sends the request again', async () => {
+    const f = setup({ p: { maxTtftMs: 180000 } })
+    const agent = fakeAgent({ nodes: [1, 2, 3, 4, 5, 6] })
+    await f.stepL({ agent, signal: signal() }, next)
+    agent.session.surface.nodes = [9, 5, 6]
+    agent.session.surface.replaceGeneration = 1
+    await f.stepL({ agent, signal: signal() }, next)
+    const options = { provider: 'p', model: 'm', sessionId: agent.id }
+    await stream(f.streamL, options, [{ type: 'finish', reason: { kind: 'error', failure: { code: 'SERVER', message: '503' } } }], 300, f.now)
+    await stream(f.streamL, options, [finish], 200000, f.now)   // the retry is the one read of the new context
+    await f.stepL({ agent, signal: signal() }, next)
+    expect(f.ctx.logger.info).not.toHaveBeenCalled()
+  })
+  it('allows one slow reply when dsh shortens a tool result early in the chat, or rebuilds the system prompt', async () => {
+    const f = setup({ p: { maxTtftMs: 180000 } })
+    const agent = fakeAgent({ nodes: [1, 2, 3, 4, 5, 6] })
+    await f.stepL({ agent, signal: signal() }, next)
+    // one for one, but everything after the changed message has to be read again
+    agent.session.surface.nodes = [1, 7, 3, 4, 5, 6]
+    agent.session.surface.replaceGeneration = 1
+    await f.stepL({ agent, signal: signal() }, next)
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [finish], 200000, f.now)
+    await f.stepL({ agent, signal: signal() }, next)
+    expect(f.ctx.logger.info).not.toHaveBeenCalled()
+  })
+  it('still watches the time to the first token while dsh only shortens the newest tool results', async () => {
+    const f = setup({ p: { maxTtftMs: 180000 } })
+    const agent = fakeAgent({ nodes: [1, 2, 3, 4, 5, 6] })
+    await f.stepL({ agent, signal: signal() }, next)
+    // near the end of the chat: the server keeps almost everything it had read
+    agent.session.surface.nodes = [1, 2, 3, 4, 5, 10, 11]
+    agent.session.surface.replaceGeneration = 1
+    await f.stepL({ agent, signal: signal() }, next)
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [finish], 200000, f.now)
+    await f.stepL({ agent, signal: signal() }, next)
+    expect(f.ctx.logger.info.mock.calls.map(([line]) => line).join('\n')).toMatch(/observed: last ttft 200 s/)
+  })
+  it('does not take a request that never got an answer for a slow one', async () => {
+    const f = setup({ p: { maxTtftMs: 180000 } })
+    const agent = fakeAgent()
+    await f.stepL({ agent, signal: signal() }, next)
+    // ten minutes in dsh-llm-gate's queue, then its timeout: the server never saw the request
+    const failed = { type: 'finish', reason: { kind: 'error', failure: { code: 'QUEUE_TIMEOUT', message: 'queue timeout after 600000ms' } } }
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [usage(0, 0), failed], 600000, f.now)
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [{ type: 'finish', reason: { kind: 'aborted' } }], 240000, f.now)
+    await f.stepL({ agent, signal: signal() }, next)
+    expect(f.ctx.logger.info).not.toHaveBeenCalled()
+    expect(await textOf(f.commands[0], agent)).toMatch(/last ttft: none yet/)
+  })
+  it('does take a request for slow that the server let run into a timeout', async () => {
+    const f = setup({ p: { maxTtftMs: 180000 } })
+    const agent = fakeAgent()
+    await f.stepL({ agent, signal: signal() }, next)
+    // the server read for five minutes and dsh gave up: no token, but the wait is real and longer than the limit
+    const timedOut = { type: 'finish', reason: { kind: 'error', failure: { code: 'TIMEOUT', message: 'pi-ai stream idle timeout after 300000ms' } } }
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [usage(0, 0), timedOut], 300000, f.now)
+    await f.stepL({ agent, signal: signal() }, next)
+    expect(f.ctx.logger.info.mock.calls.map(([line]) => line).join('\n')).toMatch(/observed: last ttft 300 s > 180 s/)
+    expect(await textOf(f.commands[0], agent)).toMatch(/no samples yet/)
+  })
+  it('measures a reply that came back empty after the server read the whole prompt', async () => {
+    const f = setup({ p: { maxTtftMs: 180000 } })
+    const agent = fakeAgent()
+    await f.stepL({ agent, signal: signal() }, next)
+    const empty = { type: 'finish', reason: { kind: 'error', failure: { code: 'EMPTY_RESPONSE', message: 'model "m" returned a completed response with no content' } } }
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [usage(90000, 0), empty], 240000, f.now)
+    expect(await textOf(f.commands[0], agent)).toMatch(/last ttft: 240 s/)
+    expect(await textOf(f.commands[0], agent)).toMatch(/\(1 sample\)/)
+  })
+  it('measures a reply that started and then failed', async () => {
+    const f = setup({ p: { maxTtftMs: 180000 } })
+    const agent = fakeAgent()
+    await f.stepL({ agent, signal: signal() }, next)
+    const cut = { type: 'finish', reason: { kind: 'error', failure: { code: 'TRANSPORT', message: 'terminated' } } }
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [{ type: 'text-delta', text: 'x' }, usage(0, 0), cut], 20000, f.now)
+    expect(await textOf(f.commands[0], agent)).toMatch(/last ttft: 20 s/)
+  })
+  it("does not hold the reply after its own compaction against maxTtftMs", async () => {
+    const measurement = { totalTokens: 10, nodes: [{ seq: 1, tokens: 400 }, { seq: 2, tokens: 400 }, { seq: 3, tokens: 400 }] }
+    const f = setup({ p: { hardCeilingTokens: 5, maxTtftMs: 180000, retainTokens: 100, action: 'compact' } }, measurement)
+    const agent = fakeAgent({ nodes: [1, 2, 3] })
+    agent.compaction.compactRegion.mockImplementation(async () => { agent.session.surface.nodes = [9, 3]; agent.session.surface.replaceGeneration += 1; return { shadowedSeqs: [1, 2], shadowedTokenCount: 800 } })
+    await f.stepL({ agent, signal: signal() }, next)
+    expect(agent.compaction.compactRegion).toHaveBeenCalledTimes(1)
+    f.ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 1, nodes: [{ seq: 9, tokens: 1 }, { seq: 3, tokens: 1 }] })
+    f.ctx.logger.info.mockClear()
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [finish], 200000, f.now)   // the cold read of what it just compacted
+    await f.stepL({ agent, signal: signal() }, next)
+    expect(f.ctx.logger.info).not.toHaveBeenCalled()
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [finish], 200000, f.now)   // and the reply after it counts again
+    await f.stepL({ agent, signal: signal() }, next)
+    expect(f.ctx.logger.info.mock.calls.map(([line]) => line).join('\n')).toMatch(/observed: last ttft 200 s/)
+  })
+  it('ignores a time from dsh-llm-gate that is older than this request', async () => {
+    const { streamL, stepL, now, commands } = setup({ p: { maxTtftMs: 180000 } })
+    const agent = fakeAgent()
+    await stepL({ agent, signal: signal() }, next)
+    const options = { provider: 'p', model: 'm', sessionId: agent.id };
+    (globalThis[Symbol.for('dsh-llm-gate.dispatched')] ??= new WeakMap()).set(options, now.t - 50000)
+    await stream(streamL, options, [usage(6000, 0), finish], 20000, now)
+    expect(await textOf(commands[0], agent)).toMatch(/last ttft: 20 s/)
+  })
+  it('forgets what it kept for a session that is gone', async () => {
+    const f = setup({ p: { maxTtftMs: 1000 } })
+    const agent = fakeAgent()
+    await f.stepL({ agent, signal: signal() }, next)
+    await stream(f.streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [finish], 5000, f.now)
+    expect(await textOf(f.commands[0], agent)).toMatch(/last ttft: 5 s/)
+    f.listeners['session/disposed']({ id: agent.id })
+    expect(await textOf(f.commands[0], agent)).toMatch(/last ttft: none yet/)
+  })
   it('forgets an observed ttft once the surface generation changes', async () => {
     const { streamL, stepL, now, ctx } = setup({ p: { maxTtftMs: 1000 } })
     const agent = fakeAgent()
     await stepL({ agent, signal: signal() }, next)                       // records generation 0 for this step
-    await stream(streamL, { provider: 'p', sessionId: agent.id }, [finish], 5000, now)
-    agent.session.surface.replaceGeneration = 1                            // compaction rewrote the surface
+    await stream(streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [finish], 5000, now)
+    agent.session.surface.replaceGeneration = 1                            // the surface was rewritten
     await stepL({ agent, signal: signal() }, next)
     expect(ctx.logger.info).not.toHaveBeenCalled()
-    await stream(streamL, { provider: 'p', sessionId: agent.id }, [finish], 5000, now)
+    await stream(streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [finish], 5000, now)
     await stepL({ agent, signal: signal() }, next)
     expect(ctx.logger.info.mock.calls[0][0]).toMatch(/observed: last ttft 5 s/)
   })
@@ -194,7 +356,7 @@ describe('llm/stream measurement', () => {
     const agent = fakeAgent({ id: 'session-zz' })
     await stepL({ agent, signal: signal() }, next)
     async function* next2() { now.t += 3000; yield { type: 'text-delta', text: 'x' }; throw new Error('boom') }
-    await expect((async () => { for await (const c of streamL({ provider: 'p', sessionId: 'session-zz' }, next2)) void c })()).rejects.toThrow('boom')
+    await expect((async () => { for await (const c of streamL({ provider: 'p', model: 'm', sessionId: 'session-zz' }, next2)) void c })()).rejects.toThrow('boom')
     await stepL({ agent, signal: signal() }, next)
     expect(ctx.logger.info.mock.calls[0][0]).toMatch(/observed: last ttft 3 s > 1 s/)
   })
@@ -254,7 +416,7 @@ describe('agent/pre-step decision', () => {
     const { streamL, stepL, now, ctx } = setup({ p: { hardCeilingTokens: 10, maxTtftMs: 1, maxColdPrefillMs: 1 } })
     const agent = fakeAgent()
     await stepL({ agent, signal: signal() }, next)
-    await stream(streamL, { provider: 'p', sessionId: agent.id }, [usage(5000, 0), finish], 5000, now)
+    await stream(streamL, { provider: 'p', model: 'm', sessionId: agent.id }, [usage(5000, 0), finish], 5000, now)
     ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 11, nodes: [] })
     await stepL({ agent, signal: signal() }, next)
     expect(ctx.logger.info).toHaveBeenCalledTimes(1)
@@ -295,7 +457,7 @@ describe('agent/pre-step decision', () => {
 describe('/context-budget command and exporter', () => {
   it('prints measurements with the compact-now estimate', async () => {
     const { streamL, now, ctx, commands } = setup({ p: { hardCeilingTokens: 100, maxColdPrefillMs: 60000, retainTokens: 20 } })
-    await stream(streamL, { provider: 'p', sessionId: 'session-abcdef1234' }, [usage(2000, 0), finish], 1000, now)
+    await stream(streamL, { provider: 'p', model: 'm', sessionId: 'session-abcdef1234' }, [usage(2000, 0), finish], 1000, now)
     ctx.tokenMeter.measure.mockReturnValue({ totalTokens: 150, nodes: [] })
     const text = await textOf(commands[0], fakeAgent())
     expect(commands[0].name).toBe('context-budget')
@@ -318,15 +480,72 @@ describe('/context-budget command and exporter', () => {
     apply(ctx, { providers: {} })
     expect(ctx.logger.exporter.mock.calls[0][0].levels).toEqual({ default: 2 })
   })
-  it('exporter prints only context-budget lines', () => {
-    const { ctx } = setup({ p: { hardCeilingTokens: 1 } })
+  it('prints only its own log lines, on stderr and never on stdout', () => {
+    const { ctx, dispose } = fakeCtx(); apply(ctx, { providers: { p: { hardCeilingTokens: 1 } } })
     const [exporter] = ctx.logger.exporter.mock.calls[0]
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation((_line, done) => { done?.(); return true })
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     try {
       exporter.export({ args: ['context-budget: p x'] })
-      exporter.export({ args: ['other: y'] })
-      expect(log.mock.calls).toEqual([['context-budget: p x']])
-    } finally { log.mockRestore() }
+      exporter.export({ args: ['other-plugin: hello'] })
+      exporter.export({ args: [new Error('not a string')] })
+      expect(err.mock.calls.map(([line]) => line)).toEqual(['context-budget: p x\n'])
+      expect(out).not.toHaveBeenCalled()
+      expect(log).not.toHaveBeenCalled()
+    } finally { err.mockRestore(); out.mockRestore(); log.mockRestore(); dispose() }
+  })
+
+  it('survives a closed stderr pipe, and listens for its error only while a line of its own is on its way', async () => {
+    await new Promise((resolve) => setImmediate(resolve))   // lines of earlier tests have settled
+    const before = process.stderr.listenerCount('error')
+    const { ctx, dispose } = fakeCtx(); apply(ctx, { providers: { p: { hardCeilingTokens: 1 } } })
+    const [exporter] = ctx.logger.exporter.mock.calls[0]
+    const callbacks = []
+    const finish = (error) => callbacks.shift()(error)
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation((_line, done) => { callbacks.push(done); return true })
+    try {
+      exporter.export({ args: ['context-budget: p x'] })
+      exporter.export({ args: ['context-budget: p x'] })
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      finish(new Error('write EPIPE'))
+      // Node emits the error one tick after it has called back, so the listener has to outlive the callback.
+      await new Promise((resolve) => process.nextTick(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      expect(() => process.stderr.emit('error', new Error('write EPIPE'))).not.toThrow()
+      // The second line is still on its way, so the listener stays after the first one is done.
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      const last = callbacks.shift()
+      last(new Error('write EPIPE')); last(new Error('write EPIPE'))   // a wrapper around stderr may call back twice
+      await new Promise((resolve) => setImmediate(resolve))
+      // dsh's own stderr writes fail as they do without the plugin.
+      expect(process.stderr.listenerCount('error')).toBe(before)
+      exporter.export({ args: ['context-budget: p x'] })   // and the next line of the plugin is covered again
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      callbacks.shift()(null)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before)
+      err.mockImplementation(() => { throw new Error('closed') })
+      expect(() => exporter.export({ args: ['context-budget: p x'] })).not.toThrow()
+      expect(process.stderr.listenerCount('error')).toBe(before)
+    } finally { err.mockRestore(); dispose() }
+  })
+  it('still listens one tick after the write of a single line has called back, which is when Node reports the error', async () => {
+    await new Promise((resolve) => setImmediate(resolve))
+    const before = process.stderr.listenerCount('error')
+    const { ctx, dispose } = fakeCtx(); apply(ctx, { providers: { p: { hardCeilingTokens: 1 } } })
+    const [exporter] = ctx.logger.exporter.mock.calls[0]
+    let done
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation((_line, callback) => { done = callback; return true })
+    try {
+      exporter.export({ args: ['context-budget: p x'] })
+      done(new Error('write EPIPE'))
+      await new Promise((resolve) => process.nextTick(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before + 1)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(process.stderr.listenerCount('error')).toBe(before)
+    } finally { err.mockRestore(); dispose() }
   })
 })
 
@@ -343,9 +562,9 @@ describe('v0.2: per-sample timestamp and cache state', () => {
   })
   it('a request with cache reads is a warm sample, without is cold', async () => {
     const { streamL, commands, now } = setup({ p: { hardCeilingTokens: 100000 } })
-    await stream(streamL, { provider: 'p', sessionId: 'session-abcdef1234' }, [usage(4000, 500), finish], 2000, now)
+    await stream(streamL, { provider: 'p', model: 'm', sessionId: 'session-abcdef1234' }, [usage(4000, 500), finish], 2000, now)
     now.t += 600000
-    await stream(streamL, { provider: 'p', sessionId: 'session-abcdef1234' }, [usage(8000), finish], 3000, now)
+    await stream(streamL, { provider: 'p', model: 'm', sessionId: 'session-abcdef1234' }, [usage(8000), finish], 3000, now)
     now.t += 120000
     const text = await textOf(commands[0], fakeAgent())
     const lines = text.split('\n').filter((l) => l.includes('tok in'))

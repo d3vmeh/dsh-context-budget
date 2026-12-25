@@ -10,9 +10,9 @@ const history = (chars) => [
 const TRUNCATED = 'summarization truncated at the token cap (incomplete checkpoint)'
 const SMALL = 'summary is not smaller than the shadowed content (347 estimated framed tokens >= 49)'
 
-function rig() {
+function rig(options = {}) {
   const report = vi.fn()
-  const pause = createPause({ report })
+  const pause = createPause({ report, ...options })
   const on = (id = 's1') => {
     const session = { id }
     const send = (type, data) => pause.onEvent(session, ev(type, data))
@@ -76,6 +76,66 @@ describe('createPause', () => {
     expect(sent).toEqual([true, true, false, false])
   })
 
+  it('does not let a pause that ordinary compaction earned block a model switch twice', () => {
+    const { on, report } = rig({ retryAfterBlockedSwitch: true }); const s = on()
+    s.send('turn/start'); s.step()
+    for (let i = 0; i < 2; i += 1) { s.compact({ error: SMALL }); s.step() }
+    s.send('turn/end', { reason: { kind: 'completed' } })
+    // The user picks another model. Its limits are different, so the compaction for the switch may well work.
+    const failedSwitch = { reason: { kind: 'error', error: { code: 'MODEL_SWITCH_COMPACTION_FAILED' } } }
+    s.send('turn/start')
+    expect(s.compact()).toBe(false)
+    s.send('turn/end', failedSwitch)
+    s.send('turn/start')
+    expect(s.compact()).toBe(true)
+    expect(report).toHaveBeenCalledTimes(1)   // and it does not announce the pause a second time
+  })
+  it('gives one try, not a fresh start: if the user stays on the old model, one more summary is all it costs', () => {
+    const { on } = rig({ retryAfterBlockedSwitch: true }); const s = on()
+    s.send('turn/start'); s.step()
+    for (let i = 0; i < 2; i += 1) { s.compact({ error: SMALL }); s.step() }
+    s.send('turn/end', { reason: { kind: 'completed' } })
+    s.send('turn/start'); s.compact()
+    s.send('turn/end', { reason: { kind: 'error', error: { code: 'MODEL_SWITCH_COMPACTION_FAILED' } } })
+    s.send('turn/start')
+    const sent = []
+    for (let i = 0; i < 4; i += 1) { sent.push(s.compact({ error: SMALL })); s.step() }
+    expect(sent).toEqual([true, false, false, false])
+  })
+  it('gives that try only after a switch that was blocked, not after any other turn', () => {
+    const { on } = rig({ retryAfterBlockedSwitch: true }); const s = on()
+    s.send('turn/start'); s.step()
+    for (let i = 0; i < 2; i += 1) { s.compact({ error: SMALL }); s.step() }
+    expect(s.compact()).toBe(false)
+    s.send('turn/end', { reason: { kind: 'error', error: { code: 'SERVER' } } })
+    s.send('turn/start')
+    expect(s.compact()).toBe(false)
+  })
+  it('still gives it when the last failed compaction before the pause ended its turn for another reason', () => {
+    const { on } = rig({ retryAfterBlockedSwitch: true }); const s = on()
+    s.send('turn/start'); s.step()
+    s.compact({ error: SMALL }); s.step()
+    s.compact({ error: SMALL }); s.send('turn/end', { reason: { kind: 'cancelled' } })   // the user stopped before the request
+    const failedSwitch = { reason: { kind: 'error', error: { code: 'MODEL_SWITCH_COMPACTION_FAILED' } } }
+    s.send('turn/start'); expect(s.compact()).toBe(false); s.send('turn/end', failedSwitch)
+    s.send('turn/start'); expect(s.compact()).toBe(true)
+  })
+  it("leaves the plugin's own early compaction paused when a switch fails", () => {
+    const { on } = rig(); const s = on()
+    s.send('turn/start'); s.step()
+    for (let i = 0; i < 2; i += 1) { s.compact({ error: SMALL }); s.step() }
+    expect(s.compact()).toBe(false)
+    s.send('turn/end', { reason: { kind: 'error', error: { code: 'MODEL_SWITCH_COMPACTION_FAILED' } } })
+    s.send('turn/start')
+    expect(s.compact()).toBe(false)
+  })
+  it('keeps a switch paused that failed on its own, turn after turn', () => {
+    const { on } = rig({ retryAfterBlockedSwitch: true }); const s = on()
+    const failedSwitch = { reason: { kind: 'error', error: { code: 'MODEL_SWITCH_COMPACTION_FAILED' } } }
+    const sent = []
+    for (let i = 0; i < 6; i += 1) { s.send('turn/start'); sent.push(s.compact({ error: SMALL })); s.send('turn/end', failedSwitch) }
+    expect(sent).toEqual([true, true, false, false, false, false])
+  })
   it('pauses a failing model switch on dsh 0.2.2, which compacts after the step has opened', () => {
     const { on } = rig(); const s = on()
     s.send('turn/start'); s.step(); s.send('turn/end')

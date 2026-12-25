@@ -125,6 +125,23 @@ const age = (deltaMs) => {
   return `${(deltaMs / 3600000).toFixed(1)} h ago`
 }
 
+// stdout carries dsh's answer in headless mode and its protocol with --json, ACP and the SDK, so lines go to stderr.
+// A write to a closed stderr pipe (a tee that died) comes back as an 'error' event, which ends dsh when nobody listens.
+// Listen only while a line of ours is on its way, so dsh's own writes behave as they do without this plugin.
+const swallow = () => {}
+let writing = 0
+const written = () => { if (--writing === 0) process.stderr.off('error', swallow) }
+function print(line) {
+  if (writing++ === 0) process.stderr.on('error', swallow)
+  // Node reports a failed write to the callback first and emits the error on the next tick, before any setImmediate.
+  let once = () => { once = () => {}; setImmediate(written) }
+  try { process.stderr.write(`${line}\n`, () => once()) } catch { once = () => {}; written() }
+}
+
+// dsh-llm-gate notes here when a request left its queue.
+const DISPATCHED = Symbol.for('dsh-llm-gate.dispatched')
+const GATE_CODES = new Set(['QUEUE_TIMEOUT', 'QUEUE_FULL', 'GATE_DISPOSED'])
+
 export function apply(ctx, config = {}, internals = {}) {
   validateConfig(config)
   const now = internals.now ?? Date.now
@@ -132,11 +149,14 @@ export function apply(ctx, config = {}, internals = {}) {
   const providers = Object.fromEntries(Object.entries(config.providers ?? {}).map(([k, c]) => [k, { retainTokens: 16000, action: 'warn', ...c }]))
   const meters = new Map()
   const lastTtft = new Map()   // session id -> { ttft, gen }: observed TTFT and the surface generation it was measured on
-  const stepGen = new Map()    // session id -> surface generation at the start of the current step
+  const stepGen = new Map()    // session id -> { gen, nodes }: the surface, generation and messages, at the start of the current step
+  const freshContext = new Set() // sessions whose context was rewritten: the next reply reads it from the start, once
   const warnedNoCompaction = new Set()
-  const meterFor = (provider) => {
-    let m = meters.get(provider)
-    if (m === undefined) { m = new RateMeter(); meters.set(provider, m) }
+  // One meter per model: a route can serve several, and they read at different speeds.
+  const meterFor = (provider, model) => {
+    const key = `${provider}/${model}`
+    let m = meters.get(key)
+    if (m === undefined) { m = new RateMeter(); meters.set(key, m) }
     return m
   }
 
@@ -147,6 +167,7 @@ export function apply(ctx, config = {}, internals = {}) {
   const checks = new Set()     // settings checks still running
   const pausing = config?.pauseFailedCompaction !== false
   const newPause = (own) => createPause({
+    retryAfterBlockedSwitch: !own,
     report: ({ provider, sessionId, reason }) => ctx.logger.info(pauseAdvice({ tag: `${provider} session=${shortId(sessionId)}`, reason, own })),
   })
   // Tracked apart, so that a limit set too low here never holds back dsh's own compaction.
@@ -165,7 +186,7 @@ export function apply(ctx, config = {}, internals = {}) {
     export: (message) => {
       const line = message.args?.[0]
       if (typeof line !== 'string') return
-      if (line.startsWith('context-budget:')) { console.log(line); return }
+      if (line.startsWith('context-budget:')) { print(line); return }
       if (pausing) dshPause.onLog(line)
       if (checking) {
         const failure = parseCompactionFailure(line)
@@ -262,16 +283,18 @@ export function apply(ctx, config = {}, internals = {}) {
     }
   }
 
-  if (warmSummary !== undefined) ctx.on('session/disposed', (session) => { warmSummary.forget(session?.id) })
   if (pausing) {
     ctx.on('session/event', (session, event) => {
       try { onSessionEvent(session, event) } catch { /* never disturb the session log */ }
     })
-    ctx.on('session/disposed', (session) => {
-      ownPause.forget(session?.id)
-      dshPause.forget(session?.id)
-    })
   }
+  ctx.on('session/disposed', (session) => {
+    const id = String(session?.id)
+    warmSummary?.forget(session?.id)
+    ownPause.forget(session?.id)
+    dshPause.forget(session?.id)
+    for (const perSession of [lastTtft, stepGen, freshContext, warnedNoCompaction]) perSession.delete(id)
+  })
 
   ctx.on('llm/stream', async function* (options, next) {
     if (checking && typeof options?.provider === 'string' && typeof options?.model === 'string') {
@@ -286,33 +309,52 @@ export function apply(ctx, config = {}, internals = {}) {
       ownPause.intercept(options)
       dshPause.intercept(options)
     }
-    // Compaction summaries are one-off requests: not representative, so not measured.
-    if (providers[options.provider] === undefined) {
+    // Only the chat's own requests are measured. Summaries are one-off, and a title or review request
+    // carries the chat's session id but waits behind its reply.
+    if (providers[options.provider] === undefined || options.purpose !== undefined) {
       for await (const chunk of next()) {
         warmSummary?.remember(options, chunk)
         yield chunk
       }
       return
     }
-    const t0 = now()
+    let t0 = now()
     let ttft
     let usage
+    let answered = false   // the server sent something of its own
+    let failure            // how the request failed: 'aborted', or the code of the error
     try {
       for await (const chunk of next()) {
-        if (ttft === undefined) ttft = now() - t0
+        if (ttft === undefined) {
+          // Installed before dsh-llm-gate, this listener runs outside it: the wait for a slot is not the server's.
+          const sent = globalThis[DISPATCHED]?.get(options)
+          if (sent > t0) t0 = sent
+          ttft = now() - t0
+        }
+        if (chunk.type === 'finish') {
+          const kind = chunk.reason?.kind
+          failure = kind === 'aborted' ? 'aborted' : kind === 'error' ? String(chunk.reason.failure?.code) : undefined
+        } else if (chunk.type !== 'usage') answered = true
         if (chunk.type === 'usage') usage = chunk.usage
         warmSummary?.remember(options, chunk)
         yield chunk
       }
     } finally {
       try {
-        if (ttft !== undefined) {
-          const id = options.sessionId === undefined ? undefined : String(options.sessionId)
-          if (id !== undefined) lastTtft.set(id, { ttft, gen: stepGen.get(id) })
+        const id = options.sessionId === undefined ? undefined : String(options.sessionId)
+        // A reply that came back empty still made the server read the prompt: its usage says how much.
+        if (failure !== undefined && !answered && !(usage?.inputTokens > 0)) {
+          // The server sent nothing of its own; dsh adds the usage and finish chunks itself. A request that was
+          // stopped, or that dsh-llm-gate refused in its queue, says nothing about the server. One that the
+          // server let run past the limit does: it took at least that long.
+          const waited = failure !== 'aborted' && !GATE_CODES.has(failure) && ttft > providers[options.provider].maxTtftMs
+          if (waited && id !== undefined && !freshContext.has(id)) lastTtft.set(id, { ttft, gen: stepGen.get(id)?.gen })
+        } else if (ttft !== undefined) {
+          if (id !== undefined && !freshContext.delete(id)) lastTtft.set(id, { ttft, gen: stepGen.get(id)?.gen })
           // dsh reports inputTokens already net of cache reads.
           if (usage !== undefined) {
             // cacheReadTokens is only set when > 0: present means the server reused its prompt cache.
-            meterFor(options.provider).add(usage.inputTokens, ttft, { at: t0, warm: (usage.cacheReadTokens ?? 0) > 0 })
+            meterFor(options.provider, options.model).add(usage.inputTokens, ttft, { at: t0, warm: (usage.cacheReadTokens ?? 0) > 0 })
           }
         }
       } catch (error) {
@@ -322,6 +364,17 @@ export function apply(ctx, config = {}, internals = {}) {
   })
 
   const generation = (agent) => agent.session.surface?.replaceGeneration
+  const surfaceOf = (agent) => ({ gen: generation(agent), nodes: [...(agent.session.surface?.nodes ?? [])] })
+  /**
+   * Whether the server has to read most of the context again: a message in the first half of what it had read
+   * is gone or replaced. That is so after a summary, a rebuilt system prompt, or the first time dsh shortens old
+   * tool results. Shortening the newest result, or new messages at the end, leaves its cache as good as whole.
+   */
+  const rewritten = (before, after) => {
+    if (before === undefined || before.gen === after.gen) return false
+    const at = before.nodes.findIndex((seq, i) => after.nodes[i] !== seq)
+    return at !== -1 && at < before.nodes.length / 2
+  }
 
   function observedTtft(agent) {
     const record = lastTtft.get(String(agent.id))
@@ -333,7 +386,7 @@ export function apply(ctx, config = {}, internals = {}) {
     const cfg = target === undefined ? undefined : providers[target.provider]
     if (cfg === undefined) return undefined
     const measurement = ctx.tokenMeter.measure(agent.session)
-    const meter = meterFor(target.provider)
+    const meter = meterFor(target.provider, target.model)
     return {
       target, cfg, measurement,
       total: measurement.totalTokens,
@@ -360,7 +413,10 @@ export function apply(ctx, config = {}, internals = {}) {
       compacting.add(id)
       let result
       try { result = await compaction.compactRegion(range.start, range.end, agent, signal) } finally { compacting.delete(id) }
-      lastTtft.delete(String(agent.id))
+      lastTtft.delete(id)
+      // The reply of this step reads the new context from the start. Note it here, where it happened.
+      freshContext.add(id)
+      stepGen.set(id, surfaceOf(agent))
       ctx.logger.info(`context-budget: ${view.tag} compacted ${result.shadowedSeqs.length} items (~${result.shadowedTokenCount} tokens)`)
       if (evaluate(view.cfg, ctx.tokenMeter.measure(agent.session).totalTokens, undefined, view.rate) !== undefined) ownPause.markNotHelped(agent.id)
     } catch (error) {
@@ -378,7 +434,11 @@ export function apply(ctx, config = {}, internals = {}) {
     }
     try {
       if (!signal.aborted) {
-        stepGen.set(String(agent.id), generation(agent))
+        const id = String(agent.id)
+        // A rewritten context, whoever rewrote it, makes the next reply slow once. That is not what maxTtftMs is for.
+        const surface = surfaceOf(agent)
+        if (rewritten(stepGen.get(id), surface)) freshContext.add(id)
+        stepGen.set(id, surface)
         const view = inspect(agent)
         const hit = view === undefined ? undefined : evaluate(view.cfg, view.total, view.lastTtftMs, view.rate)
         if (hit !== undefined) {
@@ -446,7 +506,7 @@ export function apply(ctx, config = {}, internals = {}) {
     const view = inspect(agent)
     if (view === undefined) return 'No limits are set for this provider (it has no entry under providers), so its speed is not measured.'
     const { cfg, total, rate, samples, lastTtftMs, target } = view
-    const meter = meterFor(target.provider)
+    const meter = meterFor(target.provider, target.model)
     const trip = (cond) => (cond ? '   [TRIP]' : '')
     const lines = [`context-budget (${target.provider} / ${target.model})`]
     lines.push(`  context: ${total} tokens${cfg.hardCeilingTokens === undefined ? '' : `   ceiling ${cfg.hardCeilingTokens}${trip(total > cfg.hardCeilingTokens)}`}`)

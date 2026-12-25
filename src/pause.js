@@ -18,7 +18,8 @@ function historySize(messages) {
   return size
 }
 
-export function createPause({ report }) {
+/** `retryAfterBlockedSwitch`: for dsh's own compaction, which also runs when the user picks another model. */
+export function createPause({ report, retryAfterBlockedSwitch = false }) {
   // streak: steps in a row whose compaction did not help. size: largest history that did not help.
   // skipped: steps skipped since the last real attempt.
   // The rest is about the automatic compactions since the last step's model request. That request is the
@@ -33,9 +34,11 @@ export function createPause({ report }) {
     if (s === undefined) { s = { streak: 0, size: 0, skipped: 0, inStep: false, requested: false, ...newGap }; sessions.set(id, s) }
     return s
   }
-  const clear = (s) => { s.streak = 0; s.size = 0; s.skipped = 0; s.paused = false; s.reason = undefined }
-  const countStep = (s) => {
+  const clear = (s) => { s.streak = 0; s.size = 0; s.skipped = 0; s.paused = false; s.reason = undefined; s.forSwitch = false }
+  /** `forSwitch`: the compaction was for a model switch, which ends the turn when it fails. */
+  const countStep = (s, forSwitch) => {
     if (s.succeeded) s.reason = OVER_LIMIT
+    s.forSwitch = forSwitch
     s.streak += 1
     s.size = Math.max(s.size, s.tried)
     s.skipped = 0
@@ -55,8 +58,12 @@ export function createPause({ report }) {
       case 'turn/end': {
         const s = stateOf(id)
         // A failed model switch ends the turn before its request goes out.
-        const switchFailed = s.wanted && !s.otherError && !s.blocked && event.data.reason?.error?.code === 'MODEL_SWITCH_COMPACTION_FAILED'
-        if (s.helpless || switchFailed) countStep(s)
+        const failedSwitch = event.data.reason?.error?.code === 'MODEL_SWITCH_COMPACTION_FAILED'
+        const switchFailed = s.wanted && !s.otherError && !s.blocked && failedSwitch
+        if (s.helpless || switchFailed) countStep(s, failedSwitch)
+        // The other model has other limits, and a pause that ordinary compaction earned says nothing about them.
+        // So the next compaction is tried for real, as after enough skipped steps. The pause itself stays.
+        else if (retryAfterBlockedSwitch && s.blocked && failedSwitch && !s.forSwitch) s.skipped = RETRY_AFTER_SKIPS
         else if (s.blocked) s.skipped += 1
         Object.assign(s, newGap, { inStep: false, requested: false })
         if (s.streak === 0) sessions.delete(id)
@@ -91,7 +98,7 @@ export function createPause({ report }) {
   /** The step's own model request goes out: judge the compactions that ran before it. */
   function onRequest(s) {
     if (!s.inStep || s.requested) return
-    if (s.helpless) countStep(s)
+    if (s.helpless) countStep(s, false)
     else if (s.blocked) s.skipped += 1
     else if (!s.otherError) clear(s)
     Object.assign(s, newGap, { requested: true })
