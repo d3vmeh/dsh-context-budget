@@ -12,7 +12,16 @@ const LEAST_ROOM = 2048   // below this, only a smaller maxTokens helps
 // Where the setting goes depends on the dsh version, and a wrong patch can empty a preset: too long for a message.
 const HOW_TO = 'https://github.com/d3vmeh/dsh-context-budget#changing-dshs-compaction-settings'
 const LONGEST_SUMMARY = 16384
-const DSH_LEAST_SUMMARY = 16384   // dsh 0.4 wants this much, or maxTokens when that is lower
+// dsh 0.4 (from 0.4.0-alpha.2) compacts at min(window * ratio, window - headroom): the reply reserve no longer
+// counts. In return a summary has to fit above that point, or dsh switches automatic compaction off.
+const DSH04_DEFAULT_HEADROOM = 32768
+const DSH04_DEFAULT_RATIO = 0.9
+const LEAST_SUMMARY = 1024   // a shorter summary is not worth having: then suggest more headroom
+/** dsh 0.4's fittedOutputCap: what a summary can get when the request is `input` tokens long. */
+const summaryCap = (maxTokens, window, input) => {
+  const room = window - input
+  return Math.min(maxTokens ?? Infinity, Math.floor(room - Math.min(32768, room / 4)))
+}
 
 const target = (key) => {
   const slash = key.indexOf('/')
@@ -25,8 +34,12 @@ export function parseCompactionFailure(text) {
   const m = text.slice(FAILED.length)
   let hit = /^compaction-basic: (.+?) reserves (\d+) completion tokens and (\d+) headroom tokens of its (\d+)-token context window, leaving no pressure budget/.exec(m)
   if (hit) return { kind: 'pressure', ...target(hit[1]), reserved: Number(hit[2]), headroom: Number(hit[3]), window: Number(hit[4]) }
-  hit = /^compaction-basic: (.+?) reserves (\d+) completion tokens of its (\d+)-token context window, leaving no message budget/.exec(m)
-  if (hit) return { kind: 'message', ...target(hit[1]), reserved: Number(hit[2]), window: Number(hit[3]) }
+  hit = /^compaction-basic: (.+?) keeps (\d+) headroom tokens free of its (\d+)-token context window, leaving no pressure budget/.exec(m)
+  if (hit) return { kind: 'pressure', ...target(hit[1]), reserved: 0, headroom: Number(hit[2]), window: Number(hit[3]), dsh04: true }
+  hit = /^compaction-basic: (.+?) compacts at (\d+) tokens of its (\d+)-token context window, which leaves a summary at most (-?\d+) output tokens, fewer than minSummaryTokens \((\d+)\)/.exec(m)
+  if (hit) return { kind: 'summary', ...target(hit[1]), threshold: Number(hit[2]), window: Number(hit[3]), cap: Number(hit[4]), minSummary: Number(hit[5]), dsh04: true }
+  hit = /^compaction-basic: (.+?) reserves (\d+) completion tokens of its (\d+)-token context window, leaving no message budget( for retainRatio)?/.exec(m)
+  if (hit) return { kind: 'message', ...target(hit[1]), reserved: Number(hit[2]), window: Number(hit[3]), ...(hit[4] && { dsh04: true }) }
   hit = /^BasicCompactionConfig: (.+?) retainTokens \((\d+)\) must be less than threshold tokens (\d+)/.exec(m)
   if (hit) return { kind: 'retain', ...target(hit[1]), retain: Number(hit[2]), threshold: Number(hit[3]) }
   hit = /^compaction-basic: no context capacity for (.+?);/.exec(m)
@@ -40,6 +53,8 @@ export function suggestedHeadroom(window, reserved) {
   // On a tiny window, a quarter of the room keeps the trigger well above what compaction-basic retains (16% by default).
   return room >= 16384 ? Math.min(16384, Math.max(4096, Math.floor(room / 8))) : Math.max(1, Math.floor(room / 4))
 }
+/** The same for dsh 0.4, where the headroom is all that stays free: a quarter of the window, at most dsh's own default. */
+const suggestedHeadroom04 = (window) => Math.max(1, Math.min(DSH04_DEFAULT_HEADROOM, Math.floor(window / 4)))
 
 // dsh refuses a second modelPolicies entry for the same provider and model.
 const policy = (route, model, fields, extra = '') => [
@@ -49,28 +64,38 @@ const policy = (route, model, fields, extra = '') => [
   `      - provider: ${route}`,
   `        model: ${model}`,
   ...Object.entries(fields).map(([field, value]) => `        ${field}: ${value}`),
+  ...(fields.minSummaryTokens === undefined ? [] : [`  minSummaryTokens is new in dsh 0.4. Take that line out again if you go back to dsh 0.3, which refuses it.`]),
 ]
 /**
- * dsh 0.4 only sends a summary request that leaves 4/3 of minSummaryTokens free next to its instruction, and drops
- * the oldest messages from it until that fits. The suggestion takes half of the room, because the history can be
- * larger than where compaction starts.
+ * Settings for dsh 0.4. The summary gets three quarters of the headroom, which is what dsh allows at the trigger.
+ * minSummaryTokens is half of that, so a history that has grown past the trigger still gets a whole summary. It is
+ * always named: dsh refuses to load a minimum above maxTokens, and an entry may already have a larger one.
  */
-const INSTRUCTION = 256
-const suggestedLeast = (room) => Math.max(1, Math.floor(room * 3 / 8))
-const leavesOut = (least, room) => Math.ceil(least * 4 / 3) + INSTRUCTION > room
+const headroomFields04 = ({ window, reserved = 0, ratio = DSH04_DEFAULT_RATIO, retainTokens, retainRatio }) => {
+  const headroomTokens = suggestedHeadroom04(window)
+  const trigger = Math.floor(Math.min(window * ratio, window - headroomTokens))
+  const maxTokens = Math.min(LONGEST_SUMMARY, Math.max(1, Math.floor(headroomTokens * 3 / 4)))
+  // dsh 0.4 keeps nothing after the summary unless retainTail is set
+  const retain = retainTokens ?? (retainRatio === undefined ? 0 : Math.floor((window - reserved) * retainRatio))
+  return {
+    headroomTokens,
+    maxTokens,
+    minSummaryTokens: Math.max(1, Math.min(maxTokens, Math.floor((window - trigger) * 3 / 8))),
+    ...(retain >= trigger && { retainTokens: Math.floor(trigger / 2) }),
+  }
+}
 
 /** Without maxTokens, dsh would also use the headroom as the longest a summary can be. Give it the space that is free then. */
-const headroomFields = ({ window, reserved, ratio = DSH_DEFAULT_RATIO, retainTokens, retainRatio = DSH_DEFAULT_RETAIN, minSummary }) => {
+const headroomFields = (p) => {
+  if (p.dsh04) return headroomFields04(p)
+  const { window, reserved, ratio = DSH_DEFAULT_RATIO, retainTokens, retainRatio = DSH_DEFAULT_RETAIN } = p
   const headroomTokens = suggestedHeadroom(window, reserved)
   const trigger = Math.floor(Math.min(window * ratio, window - reserved - headroomTokens))
   const maxTokens = Math.min(LONGEST_SUMMARY, Math.max(headroomTokens, window - trigger - 1024))
-  // Older versions refuse this setting. dsh 0.4 refuses a value above maxTokens.
-  const least = minSummary !== undefined && (minSummary > maxTokens || leavesOut(Math.min(DSH_LEAST_SUMMARY, maxTokens), (window - trigger) * 3 / 4))
   const retain = retainTokens ?? Math.floor((window - reserved) * retainRatio)
   return {
     headroomTokens,
     maxTokens,
-    ...(least && { minSummaryTokens: Math.min(maxTokens, suggestedLeast(window - trigger)) }),
     // dsh refuses to keep as much as it compacts at.
     ...(retain >= trigger && { retainTokens: Math.floor(trigger / 2) }),
   }
@@ -81,11 +106,20 @@ const MAXTOKENS_WHERE = `under that model in the existing "- id: llm-pi-ai" row 
 /** The message for one parsed compaction config error. */
 export function compactionAdvice(p) {
   const name = `${p.route}/${p.model}`
-  if (p.kind === 'pressure' && p.window - p.reserved >= LEAST_ROOM) {
+  if (p.kind === 'summary') {
+    const least = Math.floor((p.window - p.threshold) * 3 / 8)   // half of what dsh allows a summary at the trigger
+    const fields = least >= LEAST_SUMMARY && !p.early ? { minSummaryTokens: least, ...(p.lowerRetain !== undefined && { retainTokens: p.lowerRetain }) } : headroomFields(p)
+    return [
+      `context-budget: compaction is off for ${name}. dsh would compact at ${p.threshold} of its ${p.window} tokens, which leaves a summary at most ${p.cap} tokens, and it wants at least ${p.minSummary} (minSummaryTokens). The context will grow until the server refuses it.`,
+      ...policy(p.route, p.model, fields, fields.retainTokens === undefined ? '' : DROP_RATIO),
+    ].join('\n')
+  }
+  const reserved = p.dsh04 ? 0 : p.reserved   // dsh 0.4 does not take the reply reserve off the trigger
+  if (p.kind === 'pressure' && (p.dsh04 || p.window - reserved >= LEAST_ROOM)) {
     const lines = [
-      `context-budget: compaction is off for ${name}. Its ${p.window}-token window${p.reserved > 0 ? ` minus ${p.reserved} reserved for the reply` : ''} minus ${p.headroom} compaction headroom leaves ${p.left === undefined ? 'nothing' : `${p.left}, less than the ${p.retain} it keeps after compacting`}, so the context will grow until the server refuses it.`,
+      `context-budget: compaction is off for ${name}. Its ${p.window}-token window${reserved > 0 ? ` minus ${reserved} reserved for the reply` : ''} minus ${p.headroom} compaction headroom leaves ${p.left === undefined ? 'nothing' : `${p.left}, less than the ${p.retain} it keeps after compacting`}, so the context will grow until the server refuses it.`,
     ]
-    if (p.window - p.reserved < 8192) {
+    if (!p.dsh04 && p.window - reserved < 8192) {
       lines.push(`  The reply reserve takes most of the window. The simplest fix is to lower the model's maxTokens to ${Math.floor(p.window / 4)} ${MAXTOKENS_WHERE}. Otherwise:`)
     }
     return [...lines, ...headroomPolicy(p)].join('\n')
@@ -94,10 +128,13 @@ export function compactionAdvice(p) {
     const lowered = Math.floor(p.window / 4)
     const lines = [`context-budget: compaction is off for ${name}. Its maxTokens (${p.reserved}) takes up all of its ${p.window}-token window. Fix: lower the model's maxTokens to ${lowered} ${MAXTOKENS_WHERE}.`]
     // dsh warns once per route per run, so name the next problem now if the default headroom would still not fit.
-    const headroom = p.headroom ?? DSH_DEFAULT_HEADROOM
-    const trigger = Math.min(p.window * (p.ratio ?? DSH_DEFAULT_RATIO), p.window - lowered - headroom)
-    if (trigger < p.window / 2 || trigger <= (p.retainTokens ?? (p.window - lowered) * (p.retainRatio ?? DSH_DEFAULT_RETAIN))) {
-      lines.push(`  The ${headroom}-token compaction headroom is too large for this window too.`)
+    const headroom = p.headroom ?? (p.dsh04 ? DSH04_DEFAULT_HEADROOM : DSH_DEFAULT_HEADROOM)
+    const trigger = Math.min(p.window * (p.ratio ?? (p.dsh04 ? DSH04_DEFAULT_RATIO : DSH_DEFAULT_RATIO)), p.window - (p.dsh04 ? 0 : lowered) - headroom)
+    const short = p.dsh04 && p.minSummary !== undefined && summaryCap(p.summaryMax, p.window, Math.floor(trigger)) < p.minSummary
+    const large = trigger < p.window / 2 || trigger <= (p.retainTokens ?? (p.window - lowered) * (p.retainRatio ?? DSH_DEFAULT_RETAIN))
+    if (short || large) {
+      // A summary that does not fit is what dsh reports first, also when it would compact early.
+      lines.push(short ? `  A summary of ${p.minSummary} tokens (minSummaryTokens) would not fit above the point where dsh compacts either.` : `  The ${headroom}-token compaction headroom is too large for this window too.`)
       lines.push(...headroomPolicy({ ...p, reserved: lowered }))
     }
     return lines.join('\n')
@@ -113,7 +150,8 @@ export function compactionAdvice(p) {
 
 /** The message for a model that dsh compacts too early. */
 function earlyAdvice(facts) {
-  const { route, model, window, reserved, headroom, ratio, trigger } = facts
+  const { route, model, window, headroom, ratio, trigger } = facts
+  const reserved = facts.dsh04 ? 0 : facts.reserved
   const percent = (tokens) => Math.round((tokens / window) * 100)
   const fields = headroomFields(facts)
   const after = Math.floor(Math.min(window * ratio, window - reserved - fields.headroomTokens))
@@ -125,38 +163,36 @@ function earlyAdvice(facts) {
 
 /**
  * The one thing to change in how dsh compacts a model, or undefined when it is fine. Follows
- * compaction-basic's resolveCompactSpec: trigger = min(window * ratio, window - reserved - headroom).
+ * compaction-basic's resolveCompactSpec: trigger = min(window * ratio, window - reserved - headroom), and on
+ * dsh 0.4 (`dsh04`) min(window * ratio, window - headroom) with a summary of `minSummary` tokens fitting above it.
  */
 export function checkSettings(facts) {
-  const { route, model, window, reserved, headroom, ratio, retainTokens, retainRatio, minSummary } = facts
+  const { window, reserved, headroom, ratio, retainTokens, retainRatio, minSummary, summaryMax, dsh04 } = facts
   if (![reserved, headroom, ratio].every(Number.isFinite)) return undefined   // dsh 0.1 has no headroom
   const off = (failure) => ({ kind: 'off', short: 'compaction is off', text: compactionAdvice({ ...facts, ...failure }) })
   if (!Number.isFinite(window)) return off({ kind: 'capacity' })
-  if (reserved >= window) return off({ kind: 'message' })
-  const byRoom = window - reserved - headroom
+  // dsh 0.4 reads the reply reserve only to work out a retainRatio
+  if (reserved >= window && (!dsh04 || retainTokens === undefined)) return off({ kind: 'message' })
+  const byRoom = window - (dsh04 ? 0 : reserved) - headroom
   if (byRoom <= 0) return off({ kind: 'pressure' })
   const trigger = Math.floor(Math.min(window * ratio, byRoom))
   const retain = retainTokens ?? Math.floor((window - reserved) * (retainRatio ?? 0))
   const headroomDecides = byRoom < window * ratio
-  if (retain >= trigger) return off(headroomDecides ? { kind: 'pressure', left: trigger, retain } : { kind: 'retain', retain, threshold: trigger })
   // Once the headroom is as small as suggested, only the reply reserve is left, and that is the user's choice.
-  if (headroomDecides && trigger < window / 2 && headroom > suggestedHeadroom(window, reserved)) {
+  const early = headroomDecides && trigger < window / 2 && headroom > (dsh04 ? suggestedHeadroom04(window) : suggestedHeadroom(window, reserved))
+  if (dsh04 && minSummary !== undefined) {
+    const cap = summaryCap(summaryMax, window, trigger)
+    if (cap < minSummary) return off({ kind: 'summary', threshold: trigger, cap, early, ...(retain >= trigger && { lowerRetain: Math.floor(trigger / 2) }) })
+  }
+  if (retain >= trigger) return off(headroomDecides ? { kind: 'pressure', left: trigger, retain } : { kind: 'retain', retain, threshold: trigger })
+  if (early) {
     return {
       kind: 'early',
       short: `dsh compacts it when its window is only ${Math.round((trigger / window) * 100)}% full`,
       text: earlyAdvice({ ...facts, trigger }),
     }
   }
-  const room = window - trigger + retain   // what is kept after the summary is not in the request
-  if (minSummary === undefined || !leavesOut(minSummary, room)) return undefined
-  return {
-    kind: 'shortened',
-    short: 'dsh can leave the oldest messages out of its summaries',
-    text: [
-      `context-budget: when dsh compacts ${route}/${model}, it can leave the oldest messages out of the summary. It wants room for a summary of ${minSummary} tokens (minSummaryTokens), and there is not enough at that point.`,
-      ...policy(route, model, { minSummaryTokens: suggestedLeast(room) }),
-    ].join('\n'),
-  }
+  return undefined
 }
 
 /** True when an llm-pi-ai model declares no window and dsh fell back to its 1,000,000 default. */

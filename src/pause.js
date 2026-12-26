@@ -162,7 +162,13 @@ export function pauseAdvice({ tag, reason, own = false }) {
       ]
     : [
         `context-budget: ${tag} compaction ${why}. Pausing it for now.`,
-        `  Run /compact once the turn is over, or give the model more room: a larger contextWindow if the server has it, a smaller maxTokens, or fewer tools.`,
+        `  Run /compact once the turn is over, or give the model more room: a larger contextWindow if the server has it, fewer tools, or a smaller maxTokens (that one only counts up to dsh 0.3).`,
       ]
   return [...lines, `  To turn this off, set pauseFailedCompaction: false on context-budget.`].join('\n')
+}
+
+/** The terminal message for the pause dsh 0.4 keeps itself. `failures`: undefined when one summary request was too large. */
+export function dshPausedAdvice(failures) {
+  const why = failures === undefined ? 'a summary request did not fit in the context window' : `it counted ${failures} failed tries in a row, and a try this plugin stopped counts as one`
+  return `context-budget: dsh has paused its own compaction: ${why}. It starts again after a compaction that works (/compact, or the one dsh runs when the server says the context is full) or while you use another model.`
 }

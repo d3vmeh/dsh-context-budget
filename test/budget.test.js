@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { pauseAdvice } from '../src/pause.js'
 import {
   Config, RateMeter, apply, compactCostMs, evaluate, routedTarget, selectRange, validateConfig,
 } from '../src/index.js'
@@ -669,7 +670,8 @@ describe('compaction that starts too early', () => {
     if (web) f.services.agentPresets = { serviceFor: () => ({ config }) }
     apply(f.ctx, plugin, { relayDelayMs: 0 })
     const step = async () => { await f.listeners['agent/pre-step']({ agent, signal: signal() }, next); await settle() }
-    return { ...f, agent, step, said: () => f.ctx.logger.info.mock.calls.map((c) => c[0]).filter((l) => l.includes('dsh compacts')) }
+    const lines = (part) => () => f.ctx.logger.info.mock.calls.map((c) => c[0]).filter((l) => l.includes(part))
+    return { ...f, agent, step, said: lines('dsh compacts'), off: lines('compaction is off') }
   }
   it.each([true, false])('warns once per model, for a provider without an entry (web preset: %s)', async (web) => {
     const f = start({ web })
@@ -682,19 +684,93 @@ describe('compaction that starts too early', () => {
     for (const config of [policy({ headroomTokens: 4096, retainTail: false, minSummaryTokens: 16384, ...other }), policy({ headroomTokens: 4096, retainTail: false, minSummaryTokens: 16384, summarizationProvider: '', modelPolicies: [{ provider: 'p', model: 'm', ...other }] })]) {
       const f = start({ window: 32768, maxTokens: 4096, config })
       await f.step()
-      expect(f.said()).toHaveLength(0)
+      expect([...f.said(), ...f.off()]).toHaveLength(0)
     }
-    const same = start({ window: 32768, maxTokens: 4096, config: policy({ headroomTokens: 4096, retainTail: false, minSummaryTokens: 16384, summarizationProvider: '' }) })
+    const same = start({ window: 32768, maxTokens: 4096, config: policy({ headroomTokens: 4096, maxTokens: 16384, retainTail: false, minSummaryTokens: 16384, summarizationProvider: '' }) })
     await same.step()
-    expect(same.said()).toHaveLength(1)
+    expect(same.off()).toHaveLength(1)
   })
-  it('reads what dsh 0.4 added: the least a summary needs, and that no messages are kept after it', async () => {
-    const small = { provider: 'p', model: 'm', headroomTokens: 4096, retainTail: false, retainRatio: 0.9, minSummaryTokens: 7168 }
-    const f = start({ window: 32768, maxTokens: 4096, config: policy({ retainTail: false, minSummaryTokens: 16384, modelPolicies: [small] }) })
+  // dsh 0.4's resolved config: every policy carries maxTokens and minSummaryTokens
+  const v04 = (extra = {}) => policy({ headroomTokens: 32768, thresholdRatio: 0.9, maxTokens: 65536, minSummaryTokens: 16384, retainTail: false, ...extra })
+  it('reads what dsh 0.4 added: the least and the most a summary gets, and that no messages are kept after it', async () => {
+    const small = { provider: 'p', model: 'm', headroomTokens: 4096, thresholdRatio: 0.8, maxTokens: 7168, retainTail: false, retainRatio: 0.9, minSummaryTokens: 7168 }
+    const f = start({ window: 32768, maxTokens: 4096, config: v04({ modelPolicies: [small] }) })
+    await f.step(); await f.step()
+    expect(f.off()).toHaveLength(1)
+    expect(f.off()[0]).toMatch(/compaction is off for p\/m\. dsh would compact at 26214 of its 32768 tokens, which leaves a summary at most 4915 tokens, and it wants at least 7168 \(minSummaryTokens\)/)
+    expect(f.off()[0]).toMatch(/minSummaryTokens: 2457\n {2}minSummaryTokens is new in dsh 0\.4/)
+  })
+  it('knows that dsh 0.4 keeps nothing after the summary unless retainTail is set', async () => {
+    const quiet = start({ config: v04({ retainTokens: 100000 }) })
+    await quiet.step()
+    expect(quiet.off()).toHaveLength(0)
+    const kept = start({ config: v04({ retainTail: true, retainTokens: 100000 }) })
+    await kept.step()
+    expect(kept.off()).toHaveLength(1)
+    expect(kept.off()[0]).toMatch(/less than the 100000 it keeps after compacting/)
+  })
+  it('checks the size of summaries again when a model takes them back from the summary model set for all', async () => {
+    const own = { provider: 'p', model: 'm', summarizationProvider: '', maxTokens: 16384, minSummaryTokens: 16384 }
+    const f = start({ window: 32768, maxTokens: 4096, config: v04({ headroomTokens: 4096, summarizationProvider: 'q', summarizationModel: 'big', modelPolicies: [own] }) })
     await f.step()
-    expect(f.said()).toHaveLength(1)
-    expect(f.said()[0]).toMatch(/leave the oldest messages out of the summary\. It wants room for a summary of 7168/)
-    expect(f.said()[0]).toMatch(/minSummaryTokens: 3072$/)
+    expect(f.off()).toHaveLength(1)
+  })
+  it("prints the pause dsh 0.4 keeps itself, which it only writes to its hidden log", async () => {
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation((_line, done) => { done?.(); return true })
+    try {
+      const f = start()
+      const exp = f.ctx.logger.exporter.mock.calls[0][0]
+      exp.export({ args: ['step compaction is paused after 3 consecutive failures until a compaction succeeds or the model changes'] })
+      exp.export({ args: ['step compaction is paused because the summary request does not fit the context window until a compaction succeeds or the model changes'] })
+      exp.export({ args: ['step compaction failed: something else; continuing the turn'] })
+      const lines = err.mock.calls.map((c) => c[0])
+      expect(lines).toHaveLength(2)
+      expect(lines[0]).toBe('context-budget: dsh has paused its own compaction: it counted 3 failed tries in a row, and a try this plugin stopped counts as one. It starts again after a compaction that works (/compact, or the one dsh runs when the server says the context is full) or while you use another model.\n')
+      expect(lines[1]).toMatch(/its own compaction: a summary request did not fit in the context window\. It starts again/)
+      // only dsh's own line, whole
+      exp.export({ args: ['basic-compaction-engine step compaction is paused after 3 consecutive failures until a compaction succeeds'] })
+      exp.export({ args: ['step compaction is paused after 3 consecutive failures'] })
+      expect(err.mock.calls).toHaveLength(2)
+      const line = 'step compaction is paused after 3 consecutive failures until a compaction succeeds or the model changes'
+      // it belongs to both features, so it takes both switches to silence it
+      for (const [plugin, printed] of [[{ checkCompactionConfig: false }, 3], [{ pauseFailedCompaction: false }, 4], [{ checkCompactionConfig: false, pauseFailedCompaction: false }, 4]]) {
+        start({ plugin }).ctx.logger.exporter.mock.calls[0][0].export({ args: [line] })
+        expect(err.mock.calls).toHaveLength(printed)
+      }
+    } finally { err.mockRestore() }
+  })
+  it("uses the model's own limit for summaries and not the one set for all models", async () => {
+    const own = { provider: 'p', model: 'm', maxTokens: 16384, minSummaryTokens: 16384 }
+    const f = start({ config: v04({ maxTokens: 4096, minSummaryTokens: 4096, modelPolicies: [own] }) })
+    await f.step()
+    expect(f.off()).toHaveLength(0)
+    const tight = start({ config: v04({ modelPolicies: [{ ...own, maxTokens: 8192, minSummaryTokens: 8192, headroomTokens: 8192, thresholdRatio: 1 }] }) })
+    await tight.step()
+    expect(tight.off()[0]).toMatch(/leaves a summary at most 6144 tokens, and it wants at least 8192/)
+  })
+  it('does not count the reply reserve on dsh 0.4, and still does on older versions', async () => {
+    const now = start({ window: 131072, maxTokens: 100000, config: v04() })
+    await now.step()
+    expect(now.off()).toHaveLength(0)
+    expect(now.said()).toHaveLength(0)
+    const before = start({ window: 131072, maxTokens: 100000, config: policy({ headroomTokens: 32768 }) })
+    await before.step()
+    expect(before.off()).toHaveLength(1)
+  })
+  it("stays quiet when dsh 0.4's hidden log reports what the plugin has already explained, and speaks when it has not", async () => {
+    const line = 'step compaction failed: compaction-basic: p/m compacts at 58368 tokens of its 65536-token context window, which leaves a summary at most 5376 output tokens, fewer than minSummaryTokens (5760); raise compaction headroomTokens, lower thresholdRatio, or lower minSummaryTokens; continuing the turn'
+    const f = start({ window: 65536, maxTokens: 8192, config: v04({ headroomTokens: 7168, maxTokens: 14336, minSummaryTokens: 5760 }) })
+    await f.step()
+    f.ctx.logger.exporter.mock.calls[0][0].export({ args: [line] })
+    await settle(); await settle()
+    expect(f.off()).toHaveLength(1)
+    expect(f.off()[0]).toMatch(/minSummaryTokens: 2688\n/)
+    const blind = start({ config: undefined })   // an engine the plugin cannot read
+    blind.services.agentPresets = { serviceFor: () => ({}) }
+    blind.ctx.logger.exporter.mock.calls[0][0].export({ args: [line] })
+    await settle(); await settle()
+    expect(blind.off()).toHaveLength(1)
+    expect(blind.off()[0]).toMatch(/dsh would compact at 58368 of its 65536 tokens[\s\S]*minSummaryTokens: 2688\n/)
   })
   it("uses the model's own policy and the default reply reserve", async () => {
     const own = start({ config: policy({ modelPolicies: [{ provider: 'p', model: 'm', headroomTokens: 4096 }] }) })
@@ -711,6 +787,9 @@ describe('compaction that starts too early', () => {
       await f.step()
       expect(f.said()).toHaveLength(0)
     }
+  })
+  it('says in the pause message which advice only holds up to dsh 0.3', () => {
+    expect(pauseAdvice({ tag: 'p session=1' })).toMatch(/Run \/compact once the turn is over, or give the model more room: a larger contextWindow if the server has it, fewer tools, or a smaller maxTokens \(that one only counts up to dsh 0\.3\)\./)
   })
   it('never holds up or breaks the step', async () => {
     const f = start(); f.ctx.llm.resolveModelInfo = vi.fn(() => { throw new Error('boom') })

@@ -164,6 +164,11 @@ describe('checkSettings', () => {
     expect(check({ window: 262144, headroom: 16384, retainTokens: 230000 })).toMatchObject({ kind: 'off', text: expect.stringMatching(/retainTokens: 104857/) })
     expect(check({ window: undefined })).toMatchObject({ kind: 'off', text: expect.stringMatching(/does not know its context window/) })
   })
+  it('does not call a headroom too large that it then suggests itself', () => {
+    const { text } = check({ window: 32769, reserved: 32768, headroom: 4096, ratio: 0.5 })
+    expect(text).toMatch(/lower the model's maxTokens to 8192/)
+    expect(text).not.toMatch(/too large for this window|headroomTokens/)
+  })
   it('knows that dsh 0.1 has no headroom', () => {
     expect(check({ headroom: undefined })).toBeUndefined()
   })
@@ -188,56 +193,208 @@ describe('checkSettings', () => {
   })
 })
 
-describe('dsh 0.4 leaves old messages out of a summary that has too little room', () => {
-  const base = { route: 'r', model: 'm', window: 32768, reserved: 4096, headroom: 4096, ratio: 0.8, retainTokens: 0, minSummary: 7168 }
+// dsh 0.4 since 0.4.0-alpha.2, ported from dsh-compaction-basic 0.4.0-rc.1 (resolveCompactSpec, fittedOutputCap)
+const fitted = (maxTokens, window, input) => { const room = window - input; return Math.min(maxTokens, Math.floor(room - Math.min(32768, room / 4))) }
+function dsh04({ window, reserved, headroom, ratio, summaryMax, minSummary, retainTokens, retainRatio }) {
+  const budget = window - headroom
+  if (budget <= 0) return { error: 'pressure' }
+  const threshold = Math.floor(Math.min(window * ratio, budget))
+  if (minSummary !== undefined) {   // undefined here: another model writes the summaries
+    const cap = fitted(summaryMax, window, threshold)
+    if (cap < minSummary) return { error: 'summary', threshold, cap }
+  }
+  let retain = retainTokens   // 0 here: retainTail is off
+  if (retain === undefined) {
+    if (window - reserved <= 0) return { error: 'message' }
+    retain = Math.floor((window - reserved) * retainRatio)
+  }
+  if (retain > 0 && retain >= threshold) return { error: 'retain', retain, threshold }
+  return { threshold }
+}
+const fieldsOf = (text) => Object.fromEntries([...text.matchAll(/^ {8}(\w+): (\d+)$/gm)].map((m) => [m[1], Number(m[2])]))
+
+describe('dsh 0.4: the reply reserve no longer moves the trigger, and a summary has to fit above it', () => {
+  // dsh 0.4 defaults: headroom 32768, ratio 0.9, summaries up to 65536 and at least 16384, nothing kept after the summary
+  const base = { route: 'r', model: 'm', window: 131072, reserved: 32768, headroom: 32768, ratio: 0.9, retainTokens: 0, summaryMax: 65536, minSummary: 16384, dsh04: true }
   const check = (o = {}) => checkSettings({ ...base, ...o })
-  // dsh 0.4: a summary needs 4/3 of minSummaryTokens free, and 131072 more than that is not reached here
-  const needs = (min) => Math.ceil(min * 4 / 3)
-  it('warns about settings that fit dsh 0.3, and gives the one line to add', () => {
-    const { kind, short, text } = check()
-    expect(kind).toBe('shortened')
-    expect(short).toBe('dsh can leave the oldest messages out of its summaries')
-    expect(text).toMatch(/^context-budget: when dsh compacts r\/m, it can leave the oldest messages out of the summary\. It wants room for a summary of 7168 tokens \(minSummaryTokens\), and there is not enough at that point\./)
-    expect(text).toMatch(/model: m\n\s+minSummaryTokens: 3072$/)
+  it('is quiet with the default settings on a window that has room for them', () => {
+    expect(check()).toBeUndefined()
+    expect(check({ window: 65536, reserved: 8192 })).toBeUndefined()   // compacts at exactly half
+    expect(check({ window: 262144 })).toBeUndefined()
   })
-  it('says nothing on older versions, which have no such setting', () => {
-    expect(check({ minSummary: undefined })).toBeUndefined()
-    expect(checkSettings({ ...base, headroom: 65536, minSummary: undefined }).text).not.toMatch(/minSummaryTokens/)
+  it('does not count the reply reserve', () => {
+    expect(check({ reserved: 100000 })).toBeUndefined()
+    expect(check({ reserved: 200000 })).toBeUndefined()   // dsh lowers the limit of such a request itself
+    expect(checkSettings({ ...base, reserved: 100000, headroom: 32768, ratio: 0.8, dsh04: false })?.kind).toBe('off')
   })
-  it('is quiet when there is room', () => {
-    expect(check({ minSummary: 3072 })).toBeUndefined()
-    expect(check({ window: 262144, headroom: 65536, reserved: 32768, minSummary: 16384 })).toBeUndefined()
+  it('finds the three settings that switched compaction off in the live runs on 0.4.0-rc.1', () => {
+    // what 0.5.2 itself advised for a 64K window with replies up to 8192
+    const a = check({ window: 65536, reserved: 8192, headroom: 7168, summaryMax: 14336, minSummary: 5760 })
+    expect(a.kind).toBe('off')
+    expect(a.short).toBe('compaction is off')
+    expect(a.text).toMatch(/^context-budget: compaction is off for r\/m\. dsh would compact at 58368 of its 65536 tokens, which leaves a summary at most 5376 tokens, and it wants at least 5760 \(minSummaryTokens\)\./)
+    expect(fieldsOf(a.text)).toEqual({ minSummaryTokens: 2688 })
+    // what 0.4.1 to 0.5.0 advised for a 128K window
+    const b = check({ reserved: 8192, headroom: 15360, summaryMax: 16384, minSummary: 16384 })
+    expect(b.text).toMatch(/compact at 115712 of its 131072 tokens, which leaves a summary at most 11520 tokens, and it wants at least 16384/)
+    expect(fieldsOf(b.text)).toEqual({ minSummaryTokens: 5760 })
+    // and for a 32K window
+    expect(fieldsOf(check({ window: 32768, reserved: 4096, headroom: 4096, summaryMax: 16384, minSummary: 16384 }).text)).toEqual({ minSummaryTokens: 1536 })
   })
-  it('is quiet when a summary just fits', () => {
-    // the advice of 0.5.0 for a 128K window: 26214 free, 21846 plus the instruction needed
-    expect(check({ window: 131072, reserved: 8192, headroom: 15360, minSummary: 16384 })).toBeUndefined()
-    expect(check({ minSummary: 5952 })).toBeUndefined()      // 7936 of 8192
-    expect(check({ minSummary: 6000 })?.kind).toBe('shortened')
+  it('is quiet once that line is added', () => {
+    expect(check({ window: 65536, reserved: 8192, headroom: 7168, summaryMax: 14336, minSummary: 2688 })).toBeUndefined()
+    expect(check({ window: 32768, reserved: 4096, headroom: 4096, summaryMax: 7168, minSummary: 3072 })).toBeUndefined()   // 0.5.1's advice for 32K
   })
-  it('counts the messages dsh keeps after the summary as room, because they are not part of the request', () => {
-    expect(check({ minSummary: 5500, headroom: 4096, retainTokens: 4000 })).toBeUndefined()
-    expect(check({ minSummary: 7168, headroom: 4096, retainTokens: 1000 })?.kind).toBe('shortened')
-    expect(check({ minSummary: 7168, headroom: 4096, retainTokens: 4000 })).toBeUndefined()
+  it('gives a larger headroom when the room is too small for any useful summary', () => {
+    const { kind, text } = check({ window: 32768, headroom: 2048, ratio: 1, summaryMax: 4096, minSummary: 4096 })
+    expect(kind).toBe('off')
+    expect(fieldsOf(text)).toEqual({ headroomTokens: 8192, maxTokens: 6144, minSummaryTokens: 3072 })
   })
-  it('never leaves a minimum above the maxTokens it suggests', () => {
-    expect(check({ window: 131072, reserved: 32768, headroom: 65536, minSummary: 20000 }).text).toMatch(/maxTokens: 16384\n\s+minSummaryTokens: 16384/)
+  it('leaves the size of summaries alone when another model writes them', () => {
+    expect(check({ window: 65536, headroom: 7168, summaryMax: 14336, minSummary: undefined })).toBeUndefined()
   })
-  it('adds the setting to its other advice only when dsh would need it', () => {
-    expect(check({ headroom: 65536, minSummary: 16384 }).text).toMatch(/headroomTokens: 4096\n\s+maxTokens: 7168\n\s+minSummaryTokens: 3072/)
-    expect(check({ window: 131072, reserved: 32768, headroom: 65536, minSummary: 16384 }).text).not.toMatch(/minSummaryTokens/)
+  it('says compaction is off when the default headroom is as large as the window', () => {
+    const { kind, text } = check({ window: 32768, reserved: 4096 })
+    expect(kind).toBe('off')
+    expect(text).toMatch(/^context-budget: compaction is off for r\/m\. Its 32768-token window minus 32768 compaction headroom leaves nothing/)
+    expect(text).not.toMatch(/reserved for the reply|lower the model's maxTokens/)
+    expect(fieldsOf(text)).toEqual({ headroomTokens: 8192, maxTokens: 6144, minSummaryTokens: 3072 })
   })
-  it('always suggests settings that leave room for the whole history plus some growth', () => {
-    for (const window of [16384, 32768, 40960, 65536, 100000, 131072, 200000, 262144]) for (const reserved of [0, 2048, 4096, 8192, 16384, 32768]) for (const headroom of [65536, 16384, 4096]) for (const minSummary of [16384, 4096]) {
-      const found = checkSettings({ ...base, window, reserved, headroom, minSummary })
-      if (found === undefined || reserved >= window) continue
-      const value = (name) => Number(new RegExp(`${name}: (\\d+)`).exec(found.text)?.[1] ?? NaN)
-      if (Number.isNaN(value('headroomTokens')) && Number.isNaN(value('minSummaryTokens'))) continue
-      const kept = /lower the model's maxTokens to (\d+)/.exec(found.text), used = kept && found.text.includes('takes up all of') ? Number(kept[1]) : reserved
-      const trigger = Math.min(window * 0.8, window - used - (value('headroomTokens') || headroom))
-      const min = value('minSummaryTokens') || Math.min(16384, value('maxTokens') || 16384)
-      expect(needs(min), JSON.stringify({ window, reserved, headroom, minSummary, text: found.text })).toBeLessThanOrEqual((window - trigger) * 0.75)
-      if (value('maxTokens')) expect(min).toBeLessThanOrEqual(value('maxTokens'))
+  it('warns when the default headroom starts compaction before the window is half full', () => {
+    const { kind, text } = check({ window: 40000, reserved: 8192 })
+    expect(kind).toBe('early')
+    expect(text).toMatch(/^context-budget: dsh compacts r\/m at about 7232 tokens, when its 40000-token window is only 18% full\. It keeps 32768 free as compaction headroom\./)
+    expect(text).not.toMatch(/maxTokens\)|lower the model's maxTokens/)
+    expect(fieldsOf(text)).toEqual({ headroomTokens: 10000, maxTokens: 7500, minSummaryTokens: 3750 })
+    expect(text).toMatch(/about 30000 tokens \(75%\)/)
+    expect(check({ window: 40000, headroom: 10000, summaryMax: 7500, minSummary: 3750 })).toBeUndefined()
+  })
+  it('keeps the old rules for messages kept after the summary (retainTail)', () => {
+    const kept = check({ headroom: 16384, summaryMax: 8192, minSummary: 4096, retainTokens: 120000 })
+    expect(kept.kind).toBe('off')
+    expect(kept.text).toMatch(/less than the 120000 it keeps after compacting/)
+    expect(check({ ratio: 0.5, retainTokens: 70000 }).text).toMatch(/retainTokens: 32768/)
+    // a share of the window minus the reply reserve: the one place dsh 0.4 still reads it
+    expect(check({ window: 32768, reserved: 40000, headroom: 8192, summaryMax: 6144, minSummary: 3072, retainTokens: undefined, retainRatio: 0.16 }).text).toMatch(/lower the model's maxTokens to 8192/)
+    expect(check({ window: 32768, reserved: 40000, headroom: 8192, summaryMax: 6144, minSummary: 3072 })).toBeUndefined()
+  })
+  const grid = function* () {
+    for (const window of [4096, 16384, 32768, 40000, 65536, 100000, 131072, 262144, 1048576]) for (const reserved of [0, 4096, 16384, 32768, window]) {
+      for (const headroom of [2048, 4096, 7168, 15360, 32768, 65536]) for (const ratio of [0.5, 0.8, 0.9, 1]) {
+        for (const [summaryMax, minSummary] of [[65536, 16384], [headroom, Math.min(16384, headroom)], [16384, 16384], [14336, 5760], [7168, 3072], [16384, undefined]]) {
+          for (const retain of [{ retainTokens: 0 }, { retainTokens: 16000 }, { retainTokens: undefined, retainRatio: 0.16 }]) yield { ...base, window, reserved, headroom, ratio, summaryMax, minSummary, ...retain }
+        }
+      }
     }
+  }
+  it('says compaction is off exactly when dsh 0.4 refuses the settings', () => {
+    let refused = 0
+    for (const facts of grid()) {
+      const dsh = dsh04(facts)
+      if (dsh.error) refused++
+      expect(checkSettings(facts)?.kind === 'off', JSON.stringify(facts)).toBe(dsh.error !== undefined)
+    }
+    expect(refused).toBeGreaterThan(100)
+  })
+  it('gives settings that dsh 0.4 accepts, in one round', () => {
+    let fixed = 0
+    for (const facts of grid()) {
+      const found = checkSettings(facts)
+      if (found === undefined) continue
+      const f = fieldsOf(found.text), lowered = /Fix: lower the model's maxTokens to (\d+)/.exec(found.text)
+      const after = {
+        ...facts,
+        ...(lowered && { reserved: Number(lowered[1]) }),
+        ...(f.headroomTokens && { headroom: f.headroomTokens }),
+        ...(f.maxTokens && { summaryMax: f.maxTokens }),
+        ...(f.minSummaryTokens && { minSummary: f.minSummaryTokens }),
+        ...(f.retainTokens && { retainTokens: f.retainTokens, retainRatio: undefined }),
+      }
+      const name = JSON.stringify({ facts, text: found.text })
+      if (after.minSummary !== undefined) expect(after.minSummary, name).toBeLessThanOrEqual(after.summaryMax)   // dsh refuses to load otherwise
+      expect(dsh04(after).error, name).toBeUndefined()
+      expect(checkSettings(after), name).toBeUndefined()
+      fixed++
+    }
+    expect(fixed).toBeGreaterThan(100)
+  })
+  it('leaves a summary room for a history that has grown past the trigger', () => {
+    for (const facts of grid()) {
+      const f = fieldsOf(checkSettings(facts)?.text ?? '')
+      if (!f.minSummaryTokens) continue
+      const after = { ...facts, headroom: f.headroomTokens ?? facts.headroom, summaryMax: f.maxTokens ?? facts.summaryMax }
+      const { threshold } = dsh04({ ...after, minSummary: f.minSummaryTokens, retainTokens: 0 })
+      const grown = threshold + Math.floor((facts.window - threshold) / 3)
+      expect(fitted(after.summaryMax, facts.window, grown), JSON.stringify(facts)).toBeGreaterThanOrEqual(f.minSummaryTokens)
+    }
+  })
+  it('says that minSummaryTokens has to go again on dsh 0.3, whenever it names that setting', () => {
+    const back = /minSummaryTokens is new in dsh 0\.4\. Take that line out again if you go back to dsh 0\.3, which refuses it\./
+    expect(check({ window: 32768 }).text).toMatch(back)
+    expect(check({ window: 40000 }).text).toMatch(back)
+    expect(check({ window: 65536, headroom: 7168, summaryMax: 14336, minSummary: 5760 }).text).toMatch(back)
+    expect(check({ ratio: 0.5, retainTokens: 70000 }).text).not.toMatch(/dsh 0\.3/)
+  })
+  it('leaves the hint about the reply reserve out, however large that is', () => {
+    expect(check({ window: 32768, reserved: 30000 }).text).not.toMatch(/reply reserve|lower the model's maxTokens/)
+  })
+  it('works out what is kept after the summary from the window minus the reply reserve, as dsh does', () => {
+    // 80% of 24576 is below the new trigger of 24576, 80% of 32768 would not be
+    expect(fieldsOf(check({ window: 32768, reserved: 8192, retainTokens: undefined, retainRatio: 0.8 }).text)).toEqual({ headroomTokens: 8192, maxTokens: 6144, minSummaryTokens: 3072 })
+    expect(fieldsOf(check({ window: 32768, reserved: 0, retainTokens: undefined, retainRatio: 0.8 }).text)).toMatchObject({ retainTokens: 12288 })
+  })
+  it('names a summary that would not fit as the second problem, and not a headroom that is too large', () => {
+    const { text } = check({ reserved: 131072, headroom: 8192, summaryMax: 16384, minSummary: 16384, retainTokens: undefined, retainRatio: 0.16 })
+    expect(text).toMatch(/lower the model's maxTokens to 32768/)
+    expect(text).toMatch(/A summary of 16384 tokens \(minSummaryTokens\) would not fit above the point where dsh compacts either\./)
+    expect(text).not.toMatch(/too large for this window/)
+  })
+  it('names the summary first when dsh would also compact early, as dsh does', () => {
+    const big = { reserved: 32768, window: 32768, retainTokens: undefined, retainRatio: 0.16 }
+    const { text } = check({ ...big, headroom: 1024, ratio: 0.45, summaryMax: 16384, minSummary: 16384 })
+    expect(text).toMatch(/A summary of 16384 tokens \(minSummaryTokens\) would not fit/)
+    expect(text).not.toMatch(/too large for this window/)
+    // a summary that just fits is not named: 3/4 of the 16384 that stay free
+    expect(check({ ...big, window: 65536, reserved: 65536, headroom: 16384, summaryMax: 12288, minSummary: 12288 }).text).not.toMatch(/would not fit|too large/)
+    expect(check({ ...big, window: 65536, reserved: 65536, headroom: 16384, summaryMax: 12289, minSummary: 12289 }).text).toMatch(/A summary of 12289 tokens/)
+  })
+  it('never names minSummaryTokens for older versions, which refuse the setting', () => {
+    for (const window of [16384, 32768, 65536, 131072]) for (const reserved of [0, 4096, 16384, 32768, window]) for (const headroom of [4096, 65536]) {
+      expect(checkSettings({ route: 'r', model: 'm', window, reserved, headroom, ratio: 0.8, retainRatio: 0.16 })?.text ?? '').not.toMatch(/minSummaryTokens/)
+    }
+  })
+})
+
+describe('the config errors dsh 0.4 added', () => {
+  const summary = wrap('compaction-basic: room/room-m compacts at 58368 tokens of its 65536-token context window, which leaves a summary at most 5376 output tokens, fewer than minSummaryTokens (5760); raise compaction headroomTokens, lower thresholdRatio, or lower minSummaryTokens')
+  const pressure04 = wrap('compaction-basic: pin/pin-b keeps 32768 headroom tokens free of its 32768-token context window, leaving no pressure budget; reduce compaction headroomTokens or configure a larger adapter model contextWindow')
+  const message04 = wrap("compaction-basic: pin/pin-b reserves 40000 completion tokens of its 32768-token context window, leaving no message budget for retainRatio; configure the adapter model's contextWindow above the effective request maxTokens, or set retainTokens")
+  it('reads them', () => {
+    expect(parseCompactionFailure(summary)).toEqual({ kind: 'summary', route: 'room', model: 'room-m', threshold: 58368, window: 65536, cap: 5376, minSummary: 5760, dsh04: true })
+    expect(parseCompactionFailure(pressure04)).toEqual({ kind: 'pressure', route: 'pin', model: 'pin-b', reserved: 0, headroom: 32768, window: 32768, dsh04: true })
+    expect(parseCompactionFailure(message04)).toEqual({ kind: 'message', route: 'pin', model: 'pin-b', reserved: 40000, window: 32768, dsh04: true })
+  })
+  it('explains a summary that does not fit with the one line to add', () => {
+    const t = compactionAdvice(parseCompactionFailure(summary))
+    expect(t).toMatch(/^context-budget: compaction is off for room\/room-m\. dsh would compact at 58368 of its 65536 tokens, which leaves a summary at most 5376 tokens, and it wants at least 5760 \(minSummaryTokens\)\. The context will grow until the server refuses it\./)
+    expect(fieldsOf(t)).toEqual({ minSummaryTokens: 2688 })
+    expect(t).toContain('- provider: room\n')
+  })
+  it('explains a headroom as large as the window with settings for dsh 0.4', () => {
+    const t = compactionAdvice(parseCompactionFailure(pressure04))
+    expect(t).toMatch(/compaction is off for pin\/pin-b\. Its 32768-token window minus 32768 compaction headroom leaves nothing/)
+    expect(fieldsOf(t)).toEqual({ headroomTokens: 8192, maxTokens: 6144, minSummaryTokens: 3072 })
+  })
+  it('assumes the defaults of dsh 0.4 when the log line is all it has', () => {
+    // with dsh 0.3's ratio of 0.8 the trigger would be lower and the minimum 16384
+    const t = compactionAdvice(parseCompactionFailure(wrap('compaction-basic: pin/pin-b keeps 300000 headroom tokens free of its 262144-token context window, leaving no pressure budget; reduce it')))
+    expect(fieldsOf(t)).toEqual({ headroomTokens: 32768, maxTokens: 16384, minSummaryTokens: 12288 })
+  })
+  it('explains a reply reserve larger than the window, and the default headroom when that would not fit either', () => {
+    const t = compactionAdvice(parseCompactionFailure(message04))
+    expect(t).toMatch(/lower the model's maxTokens to 8192/)
+    expect(t).toMatch(/The 32768-token compaction headroom is too large for this window too/)
+    expect(fieldsOf(t)).toMatchObject({ headroomTokens: 8192, maxTokens: 6144, minSummaryTokens: 3072 })
   })
 })
 

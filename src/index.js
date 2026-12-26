@@ -1,7 +1,7 @@
 import z from '@deepseek-ai/schemastery'
 import { toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import { checkSettings, compactionAdvice, isDefaultWindow, parseCompactionFailure, windowAdvice } from './config-check.js'
-import { PAUSED_CODE, createPause, pauseAdvice } from './pause.js'
+import { PAUSED_CODE, createPause, dshPausedAdvice, pauseAdvice } from './pause.js'
 import { createWarmSummary } from './warm-summary.js'
 
 export const name = 'context-budget'
@@ -188,6 +188,9 @@ export function apply(ctx, config = {}, internals = {}) {
       if (typeof line !== 'string') return
       if (line.startsWith('context-budget:')) { print(line); return }
       if (pausing) dshPause.onLog(line)
+      // dsh 0.4 stops asking for summaries by itself and says so only here.
+      const stopped = /^step compaction is paused (because the summary request does not fit the context window|after (\d+) consecutive failures) until/.exec(line)
+      if (stopped && (checking || pausing)) print(dshPausedAdvice(stopped[2]))
       if (checking) {
         const failure = parseCompactionFailure(line)
         if (failure === undefined) return
@@ -237,8 +240,11 @@ export function apply(ctx, config = {}, internals = {}) {
       ratio: own?.thresholdRatio ?? config.thresholdRatio,
       // dsh 0.4 only keeps messages after the summary when asked to
       ...((own?.retainTail ?? config.retainTail) === false ? { retainTokens: 0 } : { retainTokens: retention.retainTokens, retainRatio: retention.retainRatio }),
-      // Since dsh 0.4. It counts in the window of the model that writes the summary.
+      // dsh 0.4 has this setting. From 0.4.0-alpha.2 on it also leaves the reply reserve out of the trigger; alpha.1 is treated the same.
+      dsh04: config.minSummaryTokens !== undefined,
+      // The least and the most a summary gets. They count in the window of the model that writes it.
       minSummary: (own?.summarizationProvider ?? config.summarizationProvider) ? undefined : own?.minSummaryTokens ?? config.minSummaryTokens,
+      summaryMax: own?.maxTokens ?? config.maxTokens,
     }
     return { facts, info, problem: checkSettings(facts) }
   }
