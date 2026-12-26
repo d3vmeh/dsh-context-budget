@@ -83,9 +83,9 @@ Each sample line shows when it was measured, how many uncached tokens the server
 
 dsh's own compaction has default settings that don't always work for local models. The plugin checks them once per model and prints what to change. This needs no configuration.
 
-- **Compaction never runs because the window is too small.** dsh keeps 65,536 tokens free as headroom, on top of the space for the reply (the model's `maxTokens`). On a 32K or 64K window that leaves nothing, so dsh turns compaction off and only notes it in its internal log. The same can happen on windows up to around 110K, depending on `maxTokens`.
-- **Compaction starts too early.** On a larger window the same headroom can make dsh compact long before it needs to. For example, with a 131K window and `maxTokens: 32768` it starts at about 32K tokens, when the window is only 25% full. You get this message when compaction would start before the window is half full.
-- **Old messages go missing from summaries (dsh 0.4).** dsh 0.4 wants a certain amount of free space for writing a summary (`minSummaryTokens`). On a small window there may not be that much, and then it leaves the oldest messages out of the summary without telling you. The plugin gives you a value that fits your window.
+- **Compaction never runs because the window is too small.** Up to dsh 0.3, dsh keeps 65,536 tokens free as headroom, on top of the space for the reply (the model's `maxTokens`). On a 32K or 64K window that leaves nothing, so dsh turns compaction off and only notes it in its internal log. The same can happen on windows up to around 110K, depending on `maxTokens`. dsh 0.4 keeps 32,768 free and no longer counts the reply, so there it only happens on windows up to 32K.
+- **Compaction starts too early.** On a larger window the same headroom can make dsh compact long before it needs to. For example, on dsh 0.3 with a 131K window and `maxTokens: 32768` it starts at about 32K tokens, when the window is only 25% full. You get this message when compaction would start before the window is half full.
+- **Compaction is off because a summary wouldn't fit (dsh 0.4).** dsh 0.4 only compacts a model if a summary of at least `minSummaryTokens` fits in the space that is still free when compaction starts (dsh only counts three quarters of that space). With a small headroom it doesn't fit, and dsh turns compaction off for that model and only notes it in its internal log. Settings that worked on dsh 0.3 can run into this after you update. The plugin gives you a value that fits.
 - **The model has no `contextWindow`.** dsh then assumes 1,000,000 tokens and waits for a limit your server never reaches. The plugin prints the line to add under that model in your profile's existing `- id: llm-pi-ai` row.
 
 The first three show up at the second step of a session, or whenever you type `/context-budget` after that. To turn these messages off, set `checkCompactionConfig: false` on `context-budget`.
@@ -100,11 +100,14 @@ modelPolicies:
     model: qwen3.8-long
     headroomTokens: 12288
     maxTokens: 16384
+    minSummaryTokens: 4608   # dsh 0.4 only
 ```
 
-`maxTokens` here is the longest a summary can be. If you leave it out, dsh uses `headroomTokens` for that too, and a small headroom would cut your summaries off.
+The numbers here are only an example. Use the ones the plugin printed for your model, because values that work for one window or dsh version can turn compaction off on another.
 
-On dsh 0.4 you may also get a `minSummaryTokens` line. Only add it there. Older versions don't know that setting, and you couldn't start a session with that preset anymore.
+`maxTokens` here is the longest a summary can be. If you leave it out, dsh uses `headroomTokens` for that too, and a small headroom would cut your summaries off. On dsh 0.4 it would turn compaction off.
+
+`minSummaryTokens` is only for dsh 0.4, where most messages have that line and some have no other. Older versions don't know the setting, and you couldn't start a session with that preset anymore. If you go back to dsh 0.3, take the line out again.
 
 Where these lines go depends on your dsh version.
 
@@ -123,6 +126,7 @@ Where these lines go depends on your dsh version.
                          model: qwen3.8-long
                          headroomTokens: 12288
                          maxTokens: 16384
+                         minSummaryTokens: 4608   # dsh 0.4 only
    ```
 
 4. Restart dsh and pick the Local preset for a new session. You can also make it the default in Settings.
@@ -139,6 +143,7 @@ Don't use a short `- id: compaction-basic` or `- id: preset-standard` row for th
         model: qwen3.8-long
         headroomTokens: 12288
         maxTokens: 16384
+        minSummaryTokens: 4608   # dsh 0.4 only
 ```
 
 **dsh 0.1.** Presets are files in `~/.dsh/.agent-presets/<id>/agent.cordis.yml`, and the `config` goes under the `compaction-basic` row in there. dsh 0.1 doesn't have `headroomTokens`, so leave that line out. dsh 0.2 and later don't read that folder anymore.
@@ -159,14 +164,16 @@ It leaves the summary request alone if you use a different model for summaries, 
 
 dsh still decides when to compact and which recent messages to keep. Since the model now sees those recent messages too, the summary may repeat a little of them. If your chat uses a high reasoning effort, the model may also think before it writes the summary, and that counts towards the summary's `maxTokens`.
 
+dsh 0.4 builds its summary requests this way itself, so there the plugin rarely has anything to change.
+
 This is on for every provider. To turn it off, set `reuseCacheForSummaries: false` on `context-budget`.
 
 ## Compaction that keeps running without helping
 
-Sometimes compaction runs but does not free enough space. dsh does not remember that, so it asks the model for another summary before the next step, and the one after that. On a local model each of those requests can cost minutes, and it may push your conversation out of the server's prompt cache. It happens when:
+Sometimes compaction runs but does not free enough space. Up to dsh 0.3, dsh does not remember that, so it asks the model for another summary before the next step, and the one after that. On a local model each of those requests can cost minutes, and it may push your conversation out of the server's prompt cache. It happens when:
 
 - the summary is no smaller than the messages it would replace, gets cut off, or comes back empty
-- the context is still over dsh's limit after a summary, often because the system prompt, tools and reply reserve (`maxTokens`) already fill most of it
+- the context is still over dsh's limit after a summary, often because the system prompt and tools already fill most of it (up to dsh 0.3 the reply reserve, `maxTokens`, counts too)
 - you switch to a model with a smaller window and the compaction needed for the switch keeps failing
 
 After two steps in a row like this, the plugin stops the summary requests for that session and prints the reason:
@@ -176,6 +183,8 @@ context-budget: llamacpp session=d1e4be82 compaction ran on 2 steps in a row wit
 ```
 
 It tries again once the history to summarize has doubled or after 5 skipped steps, and starts over after a step that needed no compaction. A server error, a timeout or a turn you stopped does not count. `/compact` is never paused, and neither is the compaction dsh runs when the server says the context is full. `/context-budget` shows when compaction is paused.
+
+dsh 0.4 has a pause of its own. After three failed tries in a row, or one where the summary request doesn't fit in the window, it stops asking for summaries. Every failed try counts there, also a server error and a try this plugin stopped. dsh starts again after a compaction that works (`/compact`, or the one it runs when the server says the context is full), while you use another model, or after a restart. So on dsh 0.4 a pause doesn't end after 5 skipped steps. dsh only notes its pause in its internal log, so the plugin prints a line when that happens. `/context-budget` doesn't show dsh's own pause.
 
 With `action: compact`, the plugin's own early compaction is paused the same way if the limit still trips afterwards. dsh's compaction keeps running in that case.
 
